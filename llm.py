@@ -493,6 +493,10 @@ def call_deepseek(messages, cfg, retries=4):
               "temperature": cfg.get("temperature", 1.0),
               "max_tokens": max_tokens,
           }
+          # OpenAI-compatible reasoning control (Gemini 4 defaults to high and cannot disable
+          # thinking; "low" is its floor). Unset for providers that do not take the field.
+          if cfg.get("reasoning_effort"):
+              payload["reasoning_effort"] = cfg["reasoning_effort"]
           if cfg.get("llm_thinking_disabled", True):
               payload["thinking"] = {"type": "disabled"}
           try:
