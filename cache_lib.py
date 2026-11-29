@@ -28,6 +28,7 @@ from collections import OrderedDict
 
 import localization
 import llm
+import cache_history as _chist
 import style as _style   # hook whitelist predicate (style.hook_type_kept) and wording tables
 
 # ---------------------------------------------------------------------------
@@ -1510,18 +1511,23 @@ def _save_lock(path):
 
 
 # Cache-file mtime memo: without it every watch poll re-reads all player caches
-# (several files of 60-160 MB of JSON).
+# (several files of 60-160 MB of JSON). Only fully hydrated caches enter this memo.
 _CACHE_LOAD_MEMO = {}   # path -> (mtime, cache_dict)
+# Split large append-only character history fields (`memories`, `trait_history`, `trait_xp`)
+# into per-campaign `history.db` (SQLite WAL) on save (v162).
+SPLIT_CACHE_HISTORY = True
+HISTORY_DB_COMPRESS = True
 
 
-def load_cache(path, fresh=False):
+def load_cache(path, fresh=False, include_history=True):
     """Read a player cache (mtime-memoized); fresh=True forces a re-read.
 
-    The returned dict may be modified by the caller, so any path that writes back
-    passes fresh=True to get its own copy."""
+    `include_history=True` transparently hydrates `memories`, `trait_history` and `trait_xp`
+    from `history.db` when `cache["history_store"] == "history.db"`. Pass `include_history=False`
+    for lightweight metadata/index reads that do not inspect character histories."""
     if not os.path.isfile(path):
         return new_cache()
-    if not fresh:
+    if not fresh and include_history:
         try:
             mt = os.path.getmtime(path)
         except OSError:
@@ -1531,7 +1537,10 @@ def load_cache(path, fresh=False):
             return hit[1]
     try:
         cache = json_load_file(path)
-        if not fresh:
+        if include_history and isinstance(cache, dict) \
+                and cache.get("history_store") == _chist.HISTORY_STORE_NAME:
+            _chist.hydrate_cache_history(cache, path, json_loads_bytes)
+        if not fresh and include_history:
             try:
                 _CACHE_LOAD_MEMO[path] = (os.path.getmtime(path), cache)
             except OSError:
@@ -1551,36 +1560,52 @@ def load_cache(path, fresh=False):
     return new_cache()
 
 
-def _write_cache_locked(cache, path):
+def _write_cache_locked(cache, path, *, split_history=None, sync_history=True):
     """Atomic write of one cache; the caller already holds `_save_lock(path)`.
 
-    Compact separators, since every reader uses json_load_file and nothing depends on indentation."""
+    When `split_history` is enabled (default), `memories`/`trait_history`/`trait_xp` are synced
+    incrementally into `history.db` first and stripped only from the slim JSON written to disk,
+    leaving the caller's in-memory dict intact."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    use_split = SPLIT_CACHE_HISTORY if split_history is None else bool(split_history)
+    to_write = cache
+    if use_split and isinstance(cache, dict) and cache.get("player_id") is not None:
+        try:
+            if sync_history:
+                _chist.sync_cache_history(cache, path, json_dumps_bytes,
+                                          compress=HISTORY_DB_COMPRESS)
+            to_write = _chist.strip_cache_history(cache)
+        except Exception as e:
+            llm.log(f"  [history.db 写入回退] {os.path.basename(path)} 回退单文件写盘: {e}")
+            to_write = cache
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    json_dump_file(cache, tmp)
+    json_dump_file(to_write, tmp)
     os.replace(tmp, path)  # atomic replace, prevents torn concurrent reads
 
 
-def save_cache(cache, path):
+def save_cache(cache, path, *, split_history=None):
     """Write a player cache atomically, under the per-path write mutex."""
     with _save_lock(path):
-        _write_cache_locked(cache, path)
+        _write_cache_locked(cache, path, split_history=split_history, sync_history=True)
+        _CACHE_LOAD_MEMO.pop(path, None)
 
 
-def update_cache(path, mutate):
+def update_cache(path, mutate, *, history_needed=True):
     """Read-modify-write one cache file under its path mutex; returns (cache, mutate(cache)).
 
-    An in-memory copy read before another writer saved the file drops that writer's fields when
-    written back: a decade-biography worker read its cache, the succession cross-check recorded
-    `player_death` in the meantime, and the worker's write erased the death, so the final
-    biography never queued. Writers that start from a read copy must therefore mutate the file
-    as it is now: `mutate` receives the newest on-disk cache, changes it in place and returns a
-    result; returning None means nothing changed and leaves the file untouched."""
+    `history_needed=False` lets pure metadata updates (e.g. setting `bio_generated` or
+    `bio_decades`) skip hydrating and resyncing `history.db` when the cache is already split."""
     with _save_lock(path):
-        cache = load_cache(path, fresh=True)
+        cache = load_cache(path, fresh=True, include_history=history_needed)
         result = mutate(cache)
         if result is not None:
-            _write_cache_locked(cache, path)
+            already_split = (isinstance(cache, dict)
+                             and cache.get("history_store") == _chist.HISTORY_STORE_NAME)
+            _write_cache_locked(
+                cache, path,
+                split_history=(True if (not history_needed and already_split) else None),
+                sync_history=(history_needed or not already_split),
+            )
             _CACHE_LOAD_MEMO.pop(path, None)
         return cache, result
 
@@ -5499,14 +5524,19 @@ def save_melt_index(melt_path, melt):
         with lzma.open(tmp, "wb") as fp:
             fp.write(payload)
     else:
-        with gzip.open(tmp, "wb", compresslevel=6) as fp:
+        with gzip.open(tmp, "wb", compresslevel=3) as fp:
             fp.write(payload)
     os.replace(tmp, path)
     return path
 
 
+_MELT_INDEX_MEMO = OrderedDict()   # path -> (mtime, idx_dict), tiny LRU for back-to-back backfills
+_MELT_INDEX_MEMO_MAX = 4
+_MELT_INDEX_MEMO_LOCK = threading.Lock()
+
+
 def load_melt_index(melt_path):
-    """Read the memory archive sidecar; None when it is missing or corrupt.
+    """Read the memory archive sidecar (tiny mtime-checked LRU); None when missing or corrupt.
 
     All suffixes are tried, since the archive and the melt can be compressed in either
     order, and the bytes are read whole to skip a decoder layer."""
@@ -5514,7 +5544,23 @@ def load_melt_index(melt_path):
         if not os.path.isfile(p):
             continue
         try:
-            return json_loads_bytes(_read_melt_bytes(p))
+            mt = os.path.getmtime(p)
+        except OSError:
+            mt = None
+        norm = os.path.abspath(p)
+        with _MELT_INDEX_MEMO_LOCK:
+            hit = _MELT_INDEX_MEMO.get(norm)
+            if hit is not None and hit[0] == mt:
+                _MELT_INDEX_MEMO.move_to_end(norm)
+                return hit[1]
+        try:
+            data = json_loads_bytes(_read_melt_bytes(p))
+            with _MELT_INDEX_MEMO_LOCK:
+                _MELT_INDEX_MEMO[norm] = (mt, data)
+                _MELT_INDEX_MEMO.move_to_end(norm)
+                while len(_MELT_INDEX_MEMO) > _MELT_INDEX_MEMO_MAX:
+                    _MELT_INDEX_MEMO.popitem(last=False)
+            return data
         except Exception:
             continue
     return None

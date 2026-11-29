@@ -287,7 +287,7 @@ def find_cache_path(cfg, player_id, playthrough_id=None):
         for dp, _dn, fns in os.walk(base):
             p = os.path.join(dp, f"player_{player_id}.json")
             if os.path.isfile(p):
-                cache = cl.load_cache(p)
+                cache = cache_meta_of(p) or cl.load_cache(p, include_history=False)
                 # An empty cache (a corrupt file renamed aside by load_cache) must not route
                 # new saves into the old session folder.
                 if not cache.get("player_id"):
@@ -458,14 +458,16 @@ def save_cache_now(path, cache):
     return path
 
 
-def update_cache_now(path, mutate):
+def update_cache_now(path, mutate, *, history_needed=False):
     """Read-modify-write a cache on the calling thread, after any pending write of this file.
 
     `mutate(cache)` receives the newest on-disk cache and returns its result; None means it
-    changed nothing, so the file and its index entry are left alone. Returns that result."""
+    changed nothing, so the file and its index entry are left alone. Every internal caller only
+    touches top-level flags or basic name fields (`bio_generated`, `bio_decades`, `player_death`,
+    `reign_end`, `output_folder`), so `history_needed` defaults to False and skips `history.db`."""
     path = os.path.abspath(path)
     flush_saves(path)
-    cache, result = cl.update_cache(path, mutate)
+    cache, result = cl.update_cache(path, mutate, history_needed=history_needed)
     if result is not None:
         update_cache_index(path, cache)
     return result
@@ -507,7 +509,7 @@ def all_caches(cfg, meta_only=False, playthrough_id=None):
                     meta = ent.get("meta") or None
                 cache = None
                 if meta is None:
-                    cache = cl.load_cache(path)
+                    cache = cl.load_cache(path, include_history=not meta_only)
                     if not cache.get("player_id"):
                         continue  # a corrupt cache (renamed by load_cache) joins no campaign
                     meta = cache_meta_fields(cache)
@@ -1742,7 +1744,6 @@ def _process_save(cfg, save, continue_mode=False):
         dt_market = time.perf_counter() - t0
         mp = _move_melt_into(cfg, folder, date, player_id, tmp)
         _record_session_melt(folder, mp)
-        _prebuild_melt_index(mp, melt, cfg=cfg, folder=folder)   # later backfills read the sidecar directly
         t0 = time.perf_counter()
         _recover_dead_memories(cfg, cache, new_deaths)
         dt_recover = time.perf_counter() - t0
@@ -1759,8 +1760,10 @@ def _process_save(cfg, save, continue_mode=False):
                 f"recover={dt_recover:.1f}s save={dt_save:.1f}s lineage={dt_lineage:.1f}s "
                 f"(总计 {time.perf_counter() - t_all:.1f}s)", detail=True)
         # Plan B: freeze newly-triggered decade/final bio packets while `melt` is hot in memory,
-        # then prune only session-created cold melts that are no longer pinned.
+        # queue sidecar after sync work (avoids GIL contention with recover/lineage), then prune
+        # session-created cold melts that are no longer pinned.
         _freeze_ready_bios(cfg, folder, cache, live_melt=melt)
+        _prebuild_melt_index(mp, melt, cfg=cfg, folder=folder)
         if not cfg.get("keep_cold_melts", False):
             _prune_cold_melts(cfg, folder, only_paths=_session_melts_of(folder))
         return player_id, melt_pt
@@ -1825,7 +1828,13 @@ def _sidecar_worker():
             if any(os.path.isfile(p) for p in cl._melt_index_variants(mp)):
                 continue
             t0 = time.time()
-            cl.save_melt_index(mp, melt)
+            if cfg and cfg.get("sidecar_in_subprocess", False):
+                subprocess.run(
+                    [sys.executable, os.path.abspath(__file__), "_index-one", mp],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+            else:
+                cl.save_melt_index(mp, melt)
             llm.log(f"  [边车] {os.path.basename(mp)} 记忆归档已预建 "
                     f"({time.time() - t0:.0f}s)")
         except Exception as e:
@@ -3784,6 +3793,11 @@ def main():
         step_rebuild_cache(cfg)
     elif cmd == "index-melts":
         step_index_melts(cfg)
+    elif cmd == "_index-one":
+        # Internal subprocess entry point for GIL-free sidecar construction
+        mp = sys.argv[2] if len(sys.argv) > 2 else ""
+        if mp and os.path.isfile(mp):
+            cl.save_melt_index(mp, cl.load_melt(mp, use_memo=False))
     elif cmd == "compact":
         # default xz; `compact --gz` selects gzip, ~10x faster to compress but 63% larger
         codec = "gz" if "--gz" in sys.argv else None

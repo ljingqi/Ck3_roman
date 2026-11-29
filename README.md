@@ -75,6 +75,7 @@ pip install -r requirements.txt
 | `auto_bio_on_death` | `true` | 检测到角色死亡时自动生成终传。 |
 | `carnal_opinions` | `false` | 是否把 Carnalitas 的好感事件并入事实面；默认关闭以缩短提示词。 |
 | `log_console_detail` | `false` | 置 `true` 时控制台打印逐份归档等高清明细。 |
+| `keep_cold_melts` | `false` | 默认只保留最新熔件与尚未写完传记所需的活跃熔件（记忆索引全留）；需要长期留全量旧熔件用于 `rebuild-cache` 时置 `true`。 |
 
 **第一次运行需要先建表（手动，只此一次）。** 双击项目根目录的 `重建对照表.bat`：
 程序会扫描游戏与启用的 Mod，生成全部中文对照表（`data\*.json`，约 30 MB），
@@ -129,6 +130,7 @@ python pipeline.py build-tables --only=loc,traits
                                    :: 只重建指定表（键名见 data\<键>.json）
 python pipeline.py index-melts     :: 预建熔件的记忆索引（加快日后回溯）
 python pipeline.py compact [--gz]  :: 压缩归档冷熔件（默认 xz，体积最小）
+python pipeline.py prune [--yes]   :: 预演（加 --yes 执行）清理已无未写传记引用的冷熔件（边车全留）
 python pipeline.py epilogue [家族]  :: 封档总评：上下键选战役文件夹，撰写全族总评
 python pipeline.py epilogue 洪氏2 --force
                                    :: 指定文件夹（--force 覆盖已有总评）

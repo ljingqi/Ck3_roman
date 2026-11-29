@@ -84,6 +84,7 @@ contains your API key and is excluded by `.gitignore`, so it will not be committ
 | `auto_bio_on_death` | `true` | Automatically generate a final biography when a character death is detected. |
 | `carnal_opinions` | `false` | Include Carnalitas opinion events in the facts; off by default to shorten prompts. |
 | `log_console_detail` | `false` | When `true`, print detailed archive-by-archive output to the console. |
+| `keep_cold_melts` | `false` | By default keeps only the newest melt and melts still needed by pending biographies (all memory sidecars are kept); set `true` to retain every full historical melt for `rebuild-cache`. |
 
 **The first run requires building the lookup tables once (manual, one time).**
 Double-click `重建对照表.bat` in the project root: the program scans the game and enabled
@@ -149,6 +150,7 @@ python pipeline.py build-tables --only=loc,traits
                                     :: (keys are filenames in data\<key>.json)
 python pipeline.py index-melts      :: prebuild memory indexes for melts (speeds up lookups)
 python pipeline.py compact [--gz]   :: compress archived cold melts (xz by default, smallest)
+python pipeline.py prune [--yes]    :: dry-run (or with --yes delete) unpinned cold melts (memory sidecars kept)
 python pipeline.py epilogue [dynasty]
                                     :: closing review: choose a campaign folder with the
                                     :: arrow keys and write a dynasty-wide review
