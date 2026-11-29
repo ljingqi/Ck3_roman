@@ -16,6 +16,7 @@ import re
 
 import cache_lib as cl
 import llm
+import prompt_engine as PE
 import style
 
 FINAL_RE = re.compile(r"^(.+)_终传_(.+)$")
@@ -400,7 +401,8 @@ def part1_messages(ch, rep, folder, rule_block):
         shared=shared_block(ch, rep, folder),
         n=len(ch["rows"]),
         chain=_chain_line(ch),
-        chapters=_first_chapters(ch))
+        chapters=_first_chapters(ch),
+        brief=PE.compose_epilogue_part1_brief(ch, rep))
     return [{"role": "system", "content": sys_msg}, {"role": "user", "content": user}]
 
 
@@ -416,6 +418,7 @@ def part2_messages(ch, rep, folder, rule_block, roster_override=None,
     sys_msg = p["epilogue_system"].format(rule_block=rule_block)
     ref_name = (rep.get("ref") or {}).get("name") \
         or (rep.get("protagonist") or {}).get("name") or "—"
+    n_houses = len(part) if part else len(house_groups(rep))
     if roster_override is not None:
         table = roster_override
         n = len([ln for ln in table.splitlines() if ln.startswith("- ")])
@@ -430,18 +433,16 @@ def part2_messages(ch, rep, folder, rule_block, roster_override=None,
         n = len(rep.get("rows") or [])
         families = "、".join(f"{g['label']}（{g['count']}人）"
                              for g in house_groups(rep)) or (rep.get("dynasty_name") or "同宗")
-    if not table:
+    is_empty = not bool(table)
+    if is_empty:
         table = "（本次存档中，同宗在世者皆无领地与头衔）"
         n = 0
     lo = max(160, 35 * n)
     hi = max(280, 60 * n)
     all_groups = house_groups(rep)
     total_n = len(rep.get("rows") or [])
-    opening = "本段为第二部分开篇，首句可总起当世同宗之盛。" if part_no <= 1 \
-        else "承接前段，直接写本段第一位统治者。"
-    closing = ("末段写出本段诸房当日分布的地域格局。"
-               if part_no >= part_total
-               else "本段写到名册最后一位为止，地域格局由末段收束。")
+    opening, scope_note, closing = PE.compose_epilogue_part2_parts(
+        part_no, part_total, n, n_houses, is_empty=is_empty)
     user = p["epilogue_part2_user"].format(
         shared=shared_block(ch, rep, folder),
         protagonist=ref_name,
@@ -453,7 +454,7 @@ def part2_messages(ch, rep, folder, rule_block, roster_override=None,
         total_n=total_n,
         group_count=len(all_groups),
         all_families="、".join(f"{g['label']}{g['count']}人" for g in all_groups),
-        scope_note="",
+        scope_note=scope_note,
         as_of=_cn(rep["as_of"]),
         roster=table,
         opening=opening,

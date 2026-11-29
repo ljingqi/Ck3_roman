@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import llm
 import cache_lib as cl
 import facts as F
+import prompt_engine as PE
 import style
 
 # ---------------------------------------------------------------------------
@@ -1625,11 +1626,11 @@ def _article_facts(facts, cache, key, section=None):
                 with_death=(key != "assassins"),
                 # the dynasty-chronicle article gets no court details (vassals / council / offices)
                 with_court=(key != "chaoju"), household=True, household_rows=_hh_rows)
-            _set_block(blocks, "传主档案", "\n".join(_ident))
+            _set_block(blocks, "传主小传", "\n".join(_ident))
             if _wants_household_block(key, subject) and _hh_rows:
                 # The household block keeps its slot in the material order, but is filled at the end
                 # of this function: the pruning asks which of its people this section's own material
-                # names, and that material is built below (v109 §2.2).
+                # names, and that material is built below.
                 blocks["传主家室"] = ""
                 _hh_wanted = True
     if key == "benji":
@@ -1651,7 +1652,7 @@ def _article_facts(facts, cache, key, section=None):
         if cid is not None:
             lines, events = _subject_facts(facts, cid, scope)
             if sk == "lead":
-                blocks["传主档案"] = "\n".join(lines)
+                blocks["传主小传"] = "\n".join(lines)
             else:
                 _prof = facts.get("characters", {}).get(str(cid)) or {}
                 ev = list(_prof.get("events_subjectless") or events)
@@ -1750,7 +1751,7 @@ def _article_facts(facts, cache, key, section=None):
             ev = p.get("events_subjectless") or p.get("events") or []
             if ev:
                 fam_lines.append("  " + "\n  ".join(ev))
-        _set_block(blocks, section.get("block_title") or "家室档案",
+        _set_block(blocks, section.get("block_title") or "家室诸人",
                    "\n".join(fam_lines))
         # one line per lover (identity plus the affair -> lover -> soulmate arc), so a wife's affairs
         # become writable as a thread instead of isolated date sentences.
@@ -1941,7 +1942,7 @@ def _article_facts(facts, cache, key, section=None):
         hos = list(facts.get("holy_orders") or [])
         tcs = list(facts.get("rite_tenet_changes") or [])
         if _sec_key(section) == "lead":
-            _set_block(blocks, "礼仪档案", "\n".join(prof) if prof else "")
+            _set_block(blocks, "所奉礼仪", "\n".join(prof) if prof else "")
         elif _sec_key(section) == "tail":
             cc = list(facts.get("church_chronicle") or [])
             _cc_label = "礼仪领袖的定夺" \
@@ -2225,8 +2226,8 @@ def build_intro_messages(facts, cfg, articles=None):
     sys_msg = style.PROMPTS["intro_system"].format(
         rule_block=_rule_block(style_name))
     shared = _shared_facts_block(facts)
-    # the intro is the only article judging the whole life, so the public protagonist archive travels with it
-    shared = _render_block("【人物档案】",
+    # the intro is the only article judging the whole life, so the public protagonist overview travels with it
+    shared = _render_block("【生平概略】",
                            _protagonist_archive_lines(
                                facts, scope=F.KinScope(facts.get("player_id")))) \
         + "\n\n" + shared
@@ -2241,9 +2242,15 @@ def build_intro_messages(facts, cfg, articles=None):
         n_articles = 5
     user_msg = style.PROMPTS["intro_user"].format(
         shared=shared, theme=_decade_theme_note(facts), n_articles=n_articles,
-        preview=preview, name=name, house=house, span_cn=span_cn)
+        preview=preview, name=name, house=house, span_cn=span_cn,
+        intro_brief=PE.compose_intro_brief(facts, articles))
     return [{"role": "system", "content": sys_msg},
             {"role": "user", "content": user_msg}]
+
+
+# Boards whose opening section carries a concise intro background; other
+# specialized boards open independently to prevent repeating the overview.
+_LEAD_INTRO_BOARDS = frozenset({"benji", "jiashi"})
 
 
 def _lead_prompt_spec(article, facts, cache, cfg):
@@ -2256,34 +2263,43 @@ def _lead_prompt_spec(article, facts, cache, cfg):
     sys_msg = style.PROMPTS["system_head"].format(
         rule_block=_rule_block(style_name, key in style.SECRET_BOARDS))
     facts_txt = "\n\n".join(_render_block(k, v.split("\n")) for k, v in blocks.items())
+    subject_cid = _article_subject(facts, cache, key)
+    signals = PE.extract_signals(
+        facts, cache, key, sec, blocks, facts_txt=facts_txt, subject_cid=subject_cid)
+    composed = PE.compose_section_brief(key, _sec_key(sec), signals)
     subject_note = _subject_note(article, facts)
     custom_note = ""
     if key == "benji" and (facts["protagonist"] or {}).get("custom_start"):
         # a custom-start lineage has no father/mother rows, so the note only says how to write
         custom_note = style.PROMPTS["custom_start_note"]
-    events_block = _key_events_block(facts, key, sec,
-                                     subject=_article_subject(facts, cache, key))
+    events_block = _key_events_block(facts, key, sec, subject=subject_cid)
     shared = _shared_facts_block(facts, subject=article.get("subject"), key=key)
     return {
         "key": key,
         "title": title,
         "focus": article.get("focus") or article.get("theme") or "",
         "sec_title": sec["title"],
-        "sec_req": sec["req"],
+        "sec_req": composed["brief"],
+        "genre_voice": composed["genre_voice"],
+        "length_guide": composed["length_guide"],
+        "tier": composed["tier"],
         "sys_msg": sys_msg,
         "shared": shared,
         "custom_note": custom_note,
         "subject_note": subject_note,
         "facts_txt": facts_txt,
         "events": f"{events_block}\n\n" if events_block else "",
-        "subject_ids": [_article_subject(facts, cache, key)],
+        "subject_ids": [subject_cid],
     }
 
 
 def _render_lead_messages(spec, intro):
     """Assemble opening-section messages from a frozen lead spec and the generated intro."""
-    # dynasty chronicles get no 【总纲】, which they would copy verbatim; their own material suffices.
-    intro_block = "" if spec["key"] == "chaoju" else f"【总纲】\n{intro}\n\n"
+    intro_block = ""
+    if spec["key"] in _LEAD_INTRO_BOARDS and (intro or "").strip():
+        bg = _lead_digest(intro, limit=240, tail=160)
+        if bg:
+            intro_block = f"【全传背景】\n{bg}\n\n"
     user_msg = style.PROMPTS["lead_user"].format(
         shared=spec["shared"],
         intro=intro, intro_block=intro_block,
@@ -2291,20 +2307,22 @@ def _render_lead_messages(spec, intro):
         facts=spec["facts_txt"],
         events=spec["events"],
         title=spec["title"], focus=spec["focus"],
-        sec_title=spec["sec_title"], sec_req=spec["sec_req"])
+        sec_title=spec["sec_title"], sec_req=spec["sec_req"],
+        genre_voice=spec.get("genre_voice") or style.GENRE_VOICES["chronicle_person"],
+        length_guide=spec.get("length_guide") or style.LENGTH_GUIDES["standard"]["lead"])
     return [{"role": "system", "content": spec["sys_msg"]},
             {"role": "user", "content": user_msg}]
 
 
 def build_lead_messages(article, facts, cache, intro, cfg):
     """Opening-section prompt for one article: a byte-identical shared prefix (prefix-cache
-    hits), the intro block and the article's own fact and event blocks."""
+    hits), optional intro background and the article's own fact and event blocks."""
     return _render_lead_messages(_lead_prompt_spec(article, facts, cache, cfg), intro)
 
 
 def _subject_note(article, facts):
     """Narrative-centre note for subject articles (friend/enemy biographies); empty when the
-    article has no subject. The subject's name is fixed here once, as a leading 【传主】X."""
+    article has no subject."""
     subj = article.get("subject")
     if not subj:
         return ""
@@ -2321,13 +2339,16 @@ def _section_prompt_spec(article, section, facts, cache, cfg):
     sys_msg = style.PROMPTS["system_head"].format(
         rule_block=_rule_block(style_name, key in style.SECRET_BOARDS))
     facts_txt = "\n\n".join(_render_block(k, v.split("\n")) for k, v in blocks.items())
+    subject_cid = _article_subject(facts, cache, key)
+    signals = PE.extract_signals(
+        facts, cache, key, section, blocks, facts_txt=facts_txt, subject_cid=subject_cid)
+    composed = PE.compose_section_brief(key, _sec_key(section), signals)
     subject_note = _subject_note(article, facts)
     # dynasty chronicle sections send no 【本板块大事】, which invites invented events; the rows' dates anchor the tail
     if key == "chaoju" and _sec_key(section) not in ("lead", None):
         events_block = ""
     else:
-        events_block = _key_events_block(facts, key, section,
-                                         subject=_article_subject(facts, cache, key))
+        events_block = _key_events_block(facts, key, section, subject=subject_cid)
     # dynasty-split sections need a shorter hand-off, else the model rewrites the whole dynasty summary
     _dg_limit, _dg_tail = (120, 90) if key == "chaoju" else (260, 180)
     shared = _shared_facts_block(facts, subject=article.get("subject"), key=key)
@@ -2337,7 +2358,10 @@ def _section_prompt_spec(article, section, facts, cache, cfg):
         "title": title,
         "focus": article.get("focus") or article.get("theme") or "",
         "sec_title": section["title"],
-        "sec_req": section["req"],
+        "sec_req": composed["brief"],
+        "genre_voice": composed["genre_voice"],
+        "length_guide": composed["length_guide"],
+        "tier": composed["tier"],
         "lead_title": article["sections"][0]["title"],
         "sys_msg": sys_msg,
         "shared": shared,
@@ -2346,8 +2370,7 @@ def _section_prompt_spec(article, section, facts, cache, cfg):
         "events": f"{events_block}\n\n" if events_block else "",
         "dg_limit": _dg_limit,
         "dg_tail": _dg_tail,
-        "subject_ids": (list(section.get("members") or [])
-                        or [_article_subject(facts, cache, key)]),
+        "subject_ids": (list(section.get("members") or []) or [subject_cid]),
     }
 
 
@@ -2359,6 +2382,8 @@ def _render_section_messages(spec, lead_text):
         events=spec["events"],
         title=spec["title"], focus=spec["focus"],
         sec_title=spec["sec_title"], sec_req=spec["sec_req"],
+        genre_voice=spec.get("genre_voice") or style.GENRE_VOICES["chronicle_person"],
+        length_guide=spec.get("length_guide") or style.LENGTH_GUIDES["standard"]["mid"],
         lead_title=spec["lead_title"],
         lead_digest=_lead_digest(lead_text, limit=spec["dg_limit"], tail=spec["dg_tail"],
                                  facts_text=spec["facts_txt"]))
@@ -3455,15 +3480,11 @@ def _assassin_sections(n):
 
 
 def _chrono_mid_req(base_req, idx, total, periods, last=False, family=False):
-    """Board requirement for one chronicle chunk: prefixes `base_req` with the chunk's scope
-    (reigns, year spans, index/total), taken from the same `dynasty_chronicle` data as the material block."""
+    """Fallback board brief for one chronicle chunk; live requests use prompt_engine."""
     names = [p.get("name") or "" for p in (periods or []) if p.get("name")]
-    head = "本请求只写这一节"
-    if total > 1:
-        head += f"（第{idx + 1}节，共{total}节）"
-    head += "。"
+    step = f"（第{idx + 1}/{total}节）" if total > 1 else ""
     if family:
-        head += "本板块写先世各位统治者的辈分次序与事迹：" + "、".join(names) + "。"
+        head = f"本节{step}写先世各位掌权者的辈分次序与事迹：" + "、".join(names) + "。"
     else:
         spans = []
         for p in (periods or []):
@@ -3472,11 +3493,11 @@ def _chrono_mid_req(base_req, idx, total, periods, last=False, family=False):
             if _s:
                 spans.append(f"{p.get('name') or ''}（{llm.fmt_raw_year(_s)}至"
                              f"{llm.fmt_raw_year(_e) if _e else '今'}）")
-        head += "本板块写这几朝：" + "、".join(names) + "。"
+        head = f"本节{step}专写" + "、".join(names) + "。"
         if spans:
             head += "年代区间：" + "、".join(spans) + "。"
     if last:
-        head += "本板块是本篇的末节，写到传主在位的最后一年为止。"
+        head += "收束于传主在位的末年。"
     return head + "\n\n" + (base_req or "")
 
 
@@ -3681,32 +3702,11 @@ def _mid_req_for_group(base_req, idx, total, group):
         who = "；".join(bits)
     if not who:
         who = "、".join(names) if names else label
-    head = ""
+    step = f"（第{idx + 1}/{total}节）" if total > 1 else ""
     if kind == "child":
-        head = f"本请求只写这一组子女：{who}"
-        if total > 1:
-            head += f"（第{idx + 1}节，共{total}节）"
-        head += "。"
-        if len(kids) > 1:
-            head += (f"本组子女共{len(kids)}人，已随本组档案一并给出；"
-                     "本板块逐人写出他们的受任、婚配、子嗣与家中的事。")
-        else:
-            head += ("本板块写这一名子女的成年行迹：受任何职、与何人成婚、"
-                     "已育子女，以及与父母的往来。")
+        head = f"本节{step}专写{who}的成年行迹。"
     else:
-        head = f"本请求只写这一房：{label}"
-        if total > 1:
-            head += f"（第{idx + 1}节，共{total}节）"
-        head += "。"
-        head += f"这一房是{who}。"
-        if len(mates) > 1:
-            head += (f"这一房含{len(mates)}位妻妾，已随本组档案一并给出；"
-                     "本板块逐人写出她们的结婚、感情与家中的事。")
-        if kids:
-            head += (f"这一房所出的未成年子女共{len(kids)}人，"
-                     "已随本组档案一并给出；本板块写这一房的夫妻、子女与家中的事。")
-        elif len(mates) <= 1:
-            head += "本板块写这一房夫妻与家中的事。"
+        head = f"本节{step}专写{label}一房，涵盖{who}。"
     return head + "\n\n" + (base_req or "")
 
 
@@ -3773,110 +3773,8 @@ def _liyi_has_tail(facts):
 
 
 def _liyi_req(facts):
-    """Rites theme/section requirements built only from blocks actually sent: lead and tail align
-    to facts.rite_profile / facts.church_chronicle line prefixes; focus omits holy orders (sent by
-    mid alone) and the core-tenet topic (sent by the tail's own request; every section receives
-    focus, and the mid carries no core-tenet material since v101)."""
-    prof = [str(x) for x in (facts.get("rite_profile") or [])]
-
-    def _has(prefix):
-        return any(x.startswith(prefix) for x in prof)
-
-    first = "所奉礼仪的名目"
-    if _has("源自"):
-        first += "与源流"
-    if _has("礼仪领袖"):
-        first += "、礼仪领袖为谁"
-    tail = []
-    if _has("核心教义"):
-        tail.append("核心教义逐条点名")
-    _fv, _sf = _has("宗教热情"), _has("灵性满足")
-    if _fv and _sf:
-        tail.append("宗教热情与灵性满足按档位词写出")
-    elif _fv:
-        tail.append("宗教热情按档位词写出")
-    elif _sf:
-        tail.append("灵性满足按档位词写出")
-    if _has("个人教义"):
-        tail.append("个人教义写出当前所奉的条目")
-    lead = "写传主所受之礼：" + first + "。" \
-        + ("".join(x + "，" for x in tail[:-1]) + tail[-1] + "。" if tail else "")
-
-    mid_bits, focus_bits = [], []
-    if facts.get("rite_history"):
-        mid_bits.append("受礼、改礼、立礼的年月与缘由")
-        focus_bits.append("受礼、改礼、立礼")
-    if facts.get("personal_tenets"):
-        mid_bits.append("他本人采纳个人信条的更替年份")
-        focus_bits.append("个人教义之更替")
-    if facts.get("rite_tenet_changes"):
-        mid_bits.append("礼仪核心教义的演变")
-        focus_bits.append("本礼核心教义之更替")
-    if facts.get("holy_orders"):
-        mid_bits.append("他建立或庇护的修会，逐所写出立会年份、会规、"
-                        "所领教堂领地与现任首领")
-    src = style.SECTION_REQ.get("liyi", {})
-    # ---- tail: the church's councils and papal bulls, or the rite head's rulings ----
-    # Only the lines actually sent are requested, matched against facts.church_chronicle.
-    cc = [str(x) for x in (facts.get("church_chronicle") or [])]
-    _cc_rite = facts.get("church_chronicle_kind") == "rite"
-
-    def _cc_hit(*needles):
-        return any(n in x for x in cc for n in needles)
-
-    tail_bits, tail_focus = [], []
-    if cc:
-        if any(x.startswith("教会局面") for x in cc):
-            tail_bits.append("教会当下的局面")
-            tail_focus.append("教会局面")
-        if _cc_hit("举行大公会议"):
-            tail_bits.append("大公会议的日期与主持者")
-            tail_focus.append("大公会议")
-        if _cc_hit("颁布教宗诏书"):
-            tail_bits.append("教宗诏书的颁布者与日期")
-            tail_focus.append("教宗诏书")
-        if _cc_hit("教会大分裂", "对立教宗"):
-            tail_bits.append("大分裂与对立教宗之立")
-        if _cc_hit("异端爆发", "异端礼仪", "异端复兴", "新礼仪", "分歧礼仪"):
-            tail_bits.append("异端之兴与新礼之立")
-        if _cc_hit("将原先", "将「", "列为", "改为"):
-            tail_bits.append("礼仪领袖定夺的教义条目、旧新之别与定夺的年月"
-                             if _cc_rite else
-                             "会议与诏书定夺的教义条目、旧新之别与定夺的年月")
-            tail_focus.append("定夺的教义条目、旧新之别与年月" if _cc_rite
-                              else "会议与诏书所定夺的教义")
-        if _cc_hit("改本礼信条", "主流礼仪信条", "本礼信条更改"):
-            tail_bits.append("主流礼仪信条与禁忌的更替")
-            tail_focus.append("主流礼仪信条之更替")
-        if _cc_hit("改本礼核心教义", "增定核心教义", "核心教义去", "主流礼仪核心教义"):
-            # The tail's own request carries this topic; it stays out of `focus`, which every
-            # section of the article receives, and the mid section no longer has core-tenet
-            # material (v101 moved it here).
-            tail_bits.append("主流礼仪核心教义的更替与定夺者")
-        if _cc_hit("大公教会地位"):
-            tail_bits.append("失去大公教会地位之事")
-        if not tail_focus:
-            tail_focus.append("定夺之事与年月" if _cc_rite else "教会局面")
-    return {
-        "lead": lead or (src.get("lead") or ""),
-        "mid": (("写礼仪与教义的沿革、传主在教门中的作为：" + "；".join(mid_bits) + "。")
-                if mid_bits else (src.get("mid") or "")),
-        "tail": ((("写本朝礼仪领袖对礼仪的定夺：" if _cc_rite
-                   else "写本朝教会的大公会议与教宗诏书：")
-                  + "；".join(tail_bits) + "。"
-                  "年月与人名一律照本篇给出的事实写出。")
-                 if tail_bits else
-                 ((src.get("tail_rite") or "") if _cc_rite else (src.get("tail") or ""))),
-        "focus": ("写礼仪的沿革与教门中的作为：" + "、".join(focus_bits)
-                  + (("；并写礼仪领袖的定夺：" if _cc_rite
-                      else "；并写大公会议与教宗诏书：")
-                     + "、".join(tail_focus)
-                     if tail_bits else "")
-                  if focus_bits else
-                  (("写传主所受之礼、本朝礼仪领袖对礼仪的定夺" if _cc_rite
-                    else "写传主所受之礼、本朝教会的大公会议与教宗诏书")
-                   if tail_bits else "写传主所受之礼与其教门中的作为")),
-    }
+    """Rites theme/section briefs delegated to prompt_engine.liyi_preview_focus."""
+    return PE.liyi_preview_focus(facts)
 
 
 def _apply_article_cap(articles):
@@ -3957,7 +3855,10 @@ def build_articles(facts, cache, cfg):
                         "req": _mid_req_for_group(
                             kid_req if _is_kid else mid_req, i, len(groups), g),
                         "members": list(g.get("ids") or []),
-                        "block_title": f"家室档案·{g.get('label') or ''}",
+                        "block_title": f"家室诸人·{g.get('label') or ''}",
+                        "group": g,
+                        "group_idx": i,
+                        "group_total": len(groups),
                     })
             else:
                 secs.append({"key": "mid",
@@ -4020,7 +3921,8 @@ def build_articles(facts, cache, cfg):
                         "key": "mid%d" % (_i + 1),
                         "title": _ttl.get("mid%d" % (_i + 1)) or f"纪事·王朝历代·{_i + 1}",
                         "req": _chrono_mid_req(_base, _i, _n, [_p], last=_is_last),
-                        "periods": [_p], "prev_cut": _prev_cut, "is_last": _is_last}
+                        "periods": [_p], "prev_cut": _prev_cut, "is_last": _is_last,
+                        "chunk_idx": _i, "chunk_total": _n}
                     secs.append(_sec)
                     _prev_cut = _p.get("end") or _prev_cut
             return secs
@@ -4068,14 +3970,15 @@ def build_articles(facts, cache, cfg):
                        or "按传记笔法写作。", facts),
         } for sk in sec_keys]
     _phase_words = "与".join(
-        w for w, ok in (("战争", facts.get("protagonist_war")),
-                        ("入狱", facts.get("protagonist_imprisoned"))) if ok)
+        w for w, ok in (("征伐", facts.get("protagonist_war")),
+                        ("狱中沉浮", facts.get("protagonist_imprisoned"))) if ok)
+    _gw = style.GOV_ARCHETYPES[PE.gov_archetype(facts)]
     articles = [
         {"key": "benji", "title": f"本纪·{pname}", "subject": None,
          "theme": "人物生平",
-         "focus": "只写公开的行迹：家世、执掌的地方"
+         "focus": f"家世出身、{_gw['stage']}的起落"
                   + (f"、{_phase_words}" if _phase_words else "")
-                  + "、家中添丁",
+                  + "与门庭添丁",
          "sections": mk_sections("benji")},
     ]
     if friend is not None and not _subject_has_material(facts, friend):
@@ -4088,21 +3991,21 @@ def build_articles(facts, cache, cfg):
         enemy = None
     if friend is not None:
         articles.append({"key": "friend", "title": f"列传·{fname or '好友'}",
-                         "subject": fname, "theme": "好友传记（最亲近同僚的一生）",
-                         "focus": "只写传主的生平，主角只在两人交游处出场",
+                         "subject": fname, "theme": "挚友列传",
+                         "focus": "挚友一生的际遇与两人相知聚散",
                          "sections": mk_sections("friend")})
     if enemy is not None:
         articles.append({"key": "enemy", "title": f"列传·{ename or '仇人'}",
-                         "subject": ename, "theme": "仇人传记（一生劲敌）",
-                         "focus": "只写传主一生的行迹与结仇的起因，叙述客观平实",
+                         "subject": ename, "theme": "劲敌列传",
+                         "focus": "对手生平行迹与结怨始末",
                          "sections": mk_sections("enemy")})
     # The household article's theme/focus follow the same material branch as its requirements, else a
     # wifeless, childless protagonist still gets a title promising a wife and children, and the model invents them.
     _jv = style.JIASHI_VARIANTS.get(facts.get("_jiashi_variant") or "") or {}
     articles.extend([
         {"key": "jiashi", "title": "家室列传", "subject": None,
-         "theme": _jv.get("theme") or "妻室子女的家庭画卷",
-         "focus": _jv.get("focus") or "写家中的内情：结婚、感情脉络、子女来历与血脉之争",
+         "theme": _jv.get("theme") or "妻室子女的门庭画卷",
+         "focus": _jv.get("focus") or "婚配始末、门庭冷暖与子女行迹",
          "sections": mk_sections("jiashi")},
     ])
     # The chronicle article is titled by the protagonist's top title and spans the dynasties since the
@@ -4122,10 +4025,8 @@ def build_articles(facts, cache, cfg):
     if _final and (_ttn or _dc) and not _nomad:
         _fam = bool(_dc.get("family"))
         _ttl = (_dc.get("name") or _ttn) if _fam else _ttn
-        _t_fam = "家族历代" if _fam else "王朝的世代更替与改朝换代"
-        _f_fam = ("按先世的辈分次序与他们持有的头衔，写家族的世代传承与传主的兴起"
-                  if _fam else
-                  "按各朝代的起止与历代统治者的继位缘由和卒讯，写改朝换代与主角的起落")
+        _t_fam = "家族历代" if _fam else "王朝兴替"
+        _f_fam = ("先世辈分传承与门第兴起" if _fam else "历代国祚兴替、诸主承继与本朝格局")
         articles.append(
             {"key": "chaoju", "title": f"{_ttl}历代记", "subject": None,
              "theme": _t_fam, "focus": _f_fam,
@@ -4133,68 +4034,71 @@ def build_articles(facts, cache, cfg):
     if facts.get("house_feuds"):
         articles.insert(4, {"key": "feuds", "title": "家族恩怨录",
                             "subject": None,
-                            "theme": "与主角家族关系不和的家族恩怨",
-                            "focus": "写仇怨的来龙去脉：开战、胜负、夺地、对方的处境与关系档位",
+                            "theme": "家族世仇",
+                            "focus": "交恶诸家的结怨渊薮与世代纠葛",
                             "sections": mk_sections("feuds")})
     if facts.get("family_artifacts"):
         articles.insert(5, {"key": "artifacts", "title": "宝物志",
                             "subject": None,
-                            "theme": "主角家族所藏重宝的流转历史",
-                            "focus": "写每件重宝的来历与流转，借宝物写人",
+                            "theme": "传家重宝",
+                            "focus": "家藏重宝的来历、易主与流转沧桑",
                             "sections": mk_sections("artifacts")})
     killed = facts.get("killed") or []
     if _has_assassins(facts):
         articles.append({
             "key": "assassins", "title": "刺客列传·刀下诸魂",
-            "subject": None, "theme": f"被主角杀死的 {len(killed)} 人的合传",
-            "focus": "为每名死者立小传：其生平、与主角的交集、死时的情形",
+            "subject": None, "theme": f"刀下{len(killed)}人合传",
+            "focus": "死于传主之手诸人的身世、恩怨与殒命情形",
             "sections": _assassin_sections(len(killed))})
     if (facts.get("laws") or {}).get("current"):
         articles.append({
             "key": "lvzhi", "title": "律法志·共和法度",
             "subject": None,
-            "theme": "共和国现行法度与本时期的修法",
-            "focus": "先列现行法度，再按时间写哪一年、哪一组由何法改为何法、谁提案",
+            "theme": "共和法度与修法沿革",
+            "focus": "现行共和法度骨架与历次修法的权势演变",
             "sections": mk_sections("lvzhi")})
     if facts.get("protagonist", {}).get("landless") or \
             facts.get("protagonist", {}).get("merchant_company"):
+        _is_mc = bool(facts.get("protagonist", {}).get("merchant_company"))
         articles.append({
             "key": "youxia", "title": "游侠列传·行纪",
-            "subject": None, "theme": "漂泊不定的行旅记录",
-            "focus": "按行程次序写漂泊：每到一地的时间、驻扎的地方、与当地势力的交集",
+            "subject": None,
+            "theme": "商团行纪" if _is_mc else "游侠行纪",
+            "focus": ("立号设栈、往来商埠的辗转行纪" if _is_mc
+                      else "立营漂泊、辗转各地与各方势力的交集"),
             "sections": mk_sections("youxia")})
     if (facts.get("trade_routes") or {}).get("条陈"):
         articles.append({
             "key": "shanglu", "title": "商路志·舟车所至",
-            "subject": None, "theme": "主角经营的商路与沿途市场",
-            "focus": "逐条写商路的开设、承袭、货物、市场、商队与盈亏",
+            "subject": None, "theme": "商路与货殖",
+            "focus": "商路辟立、货物往来、商队管事与盈亏格局",
             "sections": mk_sections("shanglu")})
     if not facts.get("protagonist", {}).get("landless") and \
             (facts.get("food_goods") or {}).get("总览"):
         articles.append({
             "key": "shihuo", "title": "食货志·物价盈虚",
-            "subject": None, "theme": "本地市场的货殖与物价",
-            "focus": "按成交量写常易之货的价势、最大涨跌幅与走势断语",
+            "subject": None, "theme": "市廛物价",
+            "focus": "本地市场大宗货物的价势起伏与世道盈虚",
             "sections": mk_sections("shihuo")})
     if facts.get("imperial_spouses"):
         articles.append({
             "key": "qizu", "title": "妻族传·帝胄姻亲",
-            "subject": None, "theme": "妻族门第（公主头衔／中华皇帝之女·姐妹）",
-            "focus": "写妻族门第与姻亲牵连（含妻室自身的经历）",
+            "subject": None, "theme": "显贵妻族",
+            "focus": "皇室与显贵妻族的门第荣枯与姻亲牵连",
             "sections": mk_sections("qizu")})
     if facts.get("protagonist", {}).get("government") and \
             _is_admin(facts):
         articles.append({
             "key": "qunying", "title": "群英录·朝堂要员",
-            "subject": None, "theme": "同朝要员的群像",
-            "focus": "写同朝要员的名录与起落，以主角为参照",
+            "subject": None, "theme": "朝堂群像",
+            "focus": "同朝要员的出身格局与进退沉浮",
             "sections": mk_sections("qunying")})
     # secrets article needs non-murder, family/retainer secrets or leverage; a murder-only run skips it
     if (facts.get("secrets") or {}).get("any"):
         articles.append({
             "key": "secrets", "title": "阴私录·隐事秘辛",
-            "subject": None, "theme": "隐事与把柄（主人公不为人知的一面）",
-            "focus": "写隐事的揭底：什么事、牵涉到谁、事情发生在哪一年、有谁知道",
+            "subject": None, "theme": "隐事与把柄",
+            "focus": "深藏暗处的隐秘、把柄牵制与知情脉络",
             "sections": mk_sections("secrets")})
     # gated by _liyi_has_material: no rite, personal-tenet or holy-order evidence skips the rites article
     if _liyi_has_material(facts):
