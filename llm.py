@@ -45,6 +45,15 @@ DEFAULT_CONFIG = {
     "llm_max_concurrency": 6,
     # biography section layout: lead = opening, mid = middle
     "bio_sections": ["lead", "mid"],
+    # cold melt retention (v162 Plan B): production mode prunes newly-cooled melts once
+    # their sidecar exists and no pending bio task needs them; set True for debugging
+    # (`rebuild-cache` / manual `compact`). Existing pre-session melts are never deleted
+    # automatically — run `pipeline.py prune --yes` explicitly when desired.
+    "keep_cold_melts": False,
+    # memory sidecar retention in game years; 0 keeps every sidecar (default: keep all)
+    "keep_sidecar_years": 0,
+    # upper bound for idle watch/continue polling backoff (seconds)
+    "poll_max_interval_seconds": 300,
 }
 
 

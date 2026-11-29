@@ -16,6 +16,7 @@ Usage:
   python pipeline.py rebuild-cache      # rebuild caches from campaign-folder melts
   python pipeline.py index-melts        # pre-build the memory archive sidecar of every melt
   python pipeline.py compact [--gz]     # archive cold melts and sidecars (default xz, ~1.4GB)
+  python pipeline.py prune [--yes]      # list (or with --yes delete) unpinned cold melts
   python pipeline.py epilogue [家族]     # 封档总评: choose a campaign folder, then write its epilogue
                                         #   (--folder 洪氏2 --force; the choice is a ↑/↓ menu)
 """
@@ -884,7 +885,8 @@ def _catchup(cfg, cache, continue_mode=False):
                     find_cache_path(cfg, player_id, melt.get("playthrough_id")) or "",
                     fresh=True)
                 pid = player_id
-            _prebuild_melt_index(mp, melt)   # later backfills read the sidecar directly
+            _record_session_melt(folder, mp)
+            _prebuild_melt_index(mp, melt, cfg=cfg, folder=folder)   # later backfills read the sidecar directly
             new_deaths = []
             if cl.extract_snapshot(cache, melt, s["date"], _new_deaths=new_deaths):
                 _ingest_market_prices(cfg, folder, melt, "catchup")
@@ -894,6 +896,9 @@ def _catchup(cfg, cache, continue_mode=False):
                 llm.log(f"  补录 {i}/{total} 并入 {s['date']}: "
                         f"相关人物 {len(cache['characters'])}")
                 _cross_check_lineage(cfg, melt, player_id)
+                _freeze_ready_bios(cfg, folder, cache, live_melt=melt)
+                if not cfg.get("keep_cold_melts", False):
+                    _prune_cold_melts(cfg, folder, only_paths=_session_melts_of(folder))
         except Exception as e:
             llm.log(f"  [跳过] {s['date']} 处理失败: {e}")
             continue
@@ -1040,21 +1045,24 @@ def tail_state_applies(cache):
     return cl.date_key(end) > cl.date_key(cache.get("last_date") or "0.0.0")
 
 
-def _backfill_tail_deaths(cfg, cache):
+def _backfill_tail_deaths(cfg, cache, preloaded_melt=None):
     """Backfill the death records of characters who died in the final year, because they appear only in
     the save after their death once the subject dies after the last snapshot merge (January 1st). The
     earliest melt after cache["last_date"] supplies them for characters already on file with an empty
     death and a matching name; a victim of the subject who was never merged at all (`player_death.kills`)
     gets a record created for him (v118). Returns (number backfilled, that melt or None), the melt also
     serving _merge_tail_title_flags."""
-    p_tail = tail_melt_candidate(cfg, cache)
-    if not p_tail:
-        return 0, None
-    try:
-        melt = cl.load_melt(p_tail)
-    except Exception as e:
-        llm.log(f"  [终传回填失败] 载入死亡后档失败: {e}")
-        return 0, None
+    if isinstance(preloaded_melt, dict):
+        melt = preloaded_melt
+    else:
+        p_tail = tail_melt_candidate(cfg, cache)
+        if not p_tail:
+            return 0, None
+        try:
+            melt = cl.load_melt(p_tail)
+        except Exception as e:
+            llm.log(f"  [终传回填失败] 载入死亡后档失败: {e}")
+            return 0, None
     pid = cache.get("player_id")
     chars = cache.get("characters") or {}
     # Backfill threshold: characters who died after last_date.
@@ -1321,32 +1329,115 @@ def _import_title_state(melt, donor, until, inclusive, tag, src=""):
     return n_new, n_hist, n_tpl
 
 
-def generate_bio(cfg, cache, force=False, decade=None, continue_mode=False):
-    """Generate a biography (final, living or the decade-th decade one) for a player and refresh the
-    family's index.html; returns (output path, facts) or None. The background biography thread passes
-    continue_mode=True, which resolves the output folder from the cache binding or the same campaign
-    and never creates a folder, so a death during a watch run cannot corrupt the binding."""
+def pending_bios_dir(cfg, folder):
+    """Directory storing frozen Plan-B biography packets for a campaign folder."""
+    return os.path.join(campaign_data_dir(cfg, folder), "pending_bios")
+
+
+def bio_packet_path(cfg, folder, player_id, kind, decade=None):
+    """Canonical path of a frozen biography packet (`death_<pid>.json` or `decade_<pid>_d<k>.json`)."""
+    d = pending_bios_dir(cfg, folder)
+    if kind == "decade" and decade:
+        return os.path.join(d, f"decade_{player_id}_d{int(decade)}.json")
+    return os.path.join(d, f"death_{player_id}.json")
+
+
+def has_pending_bio_packet(cfg, folder, player_id, kind, decade=None):
+    """Whether a frozen biography packet already exists on disk for this task."""
+    if not folder:
+        return False
+    return os.path.isfile(bio_packet_path(cfg, folder, player_id, kind, decade))
+
+
+def list_pending_bio_packets(cfg, folder):
+    """List `(kind, player_id, decade, path)` for every frozen packet in a campaign folder."""
+    d = pending_bios_dir(cfg, folder)
+    out = []
+    if not os.path.isdir(d):
+        return out
+    for fn in sorted(os.listdir(d)):
+        if not fn.endswith(".json"):
+            continue
+        p = os.path.join(d, fn)
+        m = re.match(r"^death_(\d+)\.json$", fn)
+        if m:
+            out.append(("death", int(m.group(1)), None, p))
+            continue
+        m = re.match(r"^decade_(\d+)_d(\d+)\.json$", fn)
+        if m:
+            out.append(("decade", int(m.group(1)), int(m.group(2)), p))
+    return out
+
+
+def _era_name_diffs(base_cache, era_cache):
+    """Minimal {cid: {regnal_name, name_full}} diff between base_cache and an era_view copy."""
+    if base_cache is era_cache or not isinstance(base_cache, dict) or not isinstance(era_cache, dict):
+        return {}
+    c0 = base_cache.get("characters") or {}
+    c1 = era_cache.get("characters") or {}
+    diffs = {}
+    for cid, rec1 in c1.items():
+        rec0 = c0.get(cid)
+        if rec0 is rec1 or not isinstance(rec1, dict) or not isinstance(rec0, dict):
+            continue
+        if (rec0.get("regnal_name") != rec1.get("regnal_name")
+                or rec0.get("name_full") != rec1.get("name_full")):
+            diffs[cid] = {
+                "regnal_name": rec1.get("regnal_name"),
+                "name_full": rec1.get("name_full"),
+            }
+    return diffs
+
+
+def _prepare_bio_inputs(cfg, cache, decade=None, continue_mode=False, live_melt=None):
+    """Resolve `(render_cache, melt, as_of, nickname_override, era_overrides, house, out_path,
+    source_melts)` for a biography, reusing `live_melt` in memory whenever its date matches."""
     as_of = _bio_as_of(cache, decade)
     melt = None
     render_cache = cache
-    # Regenerating a decade: render it with the melt of its own day and a cache view truncated to
-    # that day (see decade_era_melt and cl.era_view). A decade written while it ended already ran
-    # that way, so a rerun reproduces it instead of the world of the last save.
+    source_melts = []
+    live_date = str((live_melt or {}).get("date") or "")
+    live_pt = (live_melt or {}).get("playthrough_id")
+    cpt = cache.get("playthrough_id")
+    live_ok = (isinstance(live_melt, dict) and live_date
+               and (not cpt or not live_pt or str(cpt) == str(live_pt)))
+
+    def _same_date(path_or_date, target_date):
+        if not path_or_date or not target_date:
+            return False
+        try:
+            return cl.date_key(str(path_or_date)) == cl.date_key(str(target_date))
+        except Exception:
+            return False
+
+    def _date_from_melt_path(p):
+        m = re.search(r"melt_(\d+_\d{2}_\d{2})", os.path.basename(p or ""))
+        if not m:
+            return ""
+        return ".".join(str(int(x)) for x in m.group(1).split("_"))
+
+    # Regenerating or freezing a decade: render with the melt of its own day and an era_view cache.
     if decade and as_of:
         last = cache.get("last_date")
         if last and cl.date_key(str(as_of)) < cl.date_key(str(last)):
             p_era, d_era = decade_era_melt(cfg, cache, as_of)
             if p_era:
-                melt = _load_melt_of_cache(cache, p_era, d_era)
+                if live_ok and _same_date(live_date, d_era):
+                    melt = copy_shallow_landed(live_melt)
+                else:
+                    melt = _load_melt_of_cache(cache, p_era, d_era)
                 if melt is not None:
-                    # The era melt is the yearly save at or before the cutoff; state acquired
-                    # between that save and the cutoff exists only in the next melt.
+                    source_melts.append(os.path.basename(p_era))
                     p_next = tail_melt_candidate(cfg, cache, after=as_of)
                     if p_next:
                         try:
-                            next_lt = cl.load_melt_section(p_next, "landed_titles")
+                            if live_ok and _same_date(live_date, _date_from_melt_path(p_next)):
+                                next_lt = live_melt
+                            else:
+                                next_lt = cl.load_melt_section(p_next, "landed_titles")
                             _import_title_state(melt, next_lt, as_of, True, "十年截点",
                                                 os.path.basename(p_next))
+                            source_melts.append(os.path.basename(p_next))
                         except Exception as e:
                             llm.log(f"  十年截点并入失败: {e}")
                     else:
@@ -1355,26 +1446,34 @@ def generate_bio(cfg, cache, force=False, decade=None, continue_mode=False):
                     llm.log(f"  第{decade}个十年按时代渲染: {os.path.basename(p_era)} ({d_era})"
                             f"; 直辖、政体与教名按该日")
     if melt is None:
-        melt = load_latest_melt(cfg, cache)
-        if melt is None:
-            llm.log(f"玩家 {cache.get('player_id')} 无可用 melt, 跳过生成")
-            return None
+        last = cache.get("last_date")
+        if live_ok and _same_date(live_date, last):
+            melt = copy_shallow_landed(live_melt)
+            source_melts.append(f"live:{live_date}")
+        else:
+            melt = load_latest_melt(cfg, cache)
+            if melt is None:
+                llm.log(f"玩家 {cache.get('player_id')} 无可用 melt, 跳过生成")
+                return None
+            if melt.get("date"):
+                source_melts.append(str(melt.get("date")))
+
     # A death and an abdication can both fall after the last snapshot merge: backfill the records.
     pd = cache.get("player_death") or {}
     _re_end = _reign_end(cache)
     _end_date = _re_end.get("date") or pd.get("date")
     if tail_state_applies(cache):
-        _n_tail, _tail_melt = _backfill_tail_deaths(cfg, cache)
-        # The melt after the end date carries flags that exist only there (shogun_flag, joko_flag).
+        p_tail = tail_melt_candidate(cfg, cache)
+        tail_reuse = (live_ok and p_tail
+                      and _same_date(live_date, _date_from_melt_path(p_tail)))
+        _n_tail, _tail_melt = _backfill_tail_deaths(
+            cfg, cache, preloaded_melt=(live_melt if tail_reuse else None))
+        if _tail_melt is not None:
+            source_melts.append(os.path.basename(p_tail or str(_tail_melt.get("date") or "")))
         _merge_tail_title_flags(melt, _tail_melt)
-        # It also carries title changes between the last save and the end date (an empire taken days
-        # before death, or a title created in that window), which the rendered melt cannot know yet.
         _import_title_state(melt, _tail_melt, _end_date, False, "终了状态",
-                            os.path.basename(tail_melt_candidate(cfg, cache) or ""))
-    # A decade biography uses the nickname of its own era, so the era-end melt overrides it (an empty
-    # nickname included) and a nickname earned later cannot leak into an early decade. The cache's
-    # nickname_history is preferred, since reading one string from the melt meant loading the whole
-    # era-end file (6-18 s for 244 MiB); a cache without that history falls back to the melt.
+                            os.path.basename(p_tail or ""))
+
     nickname_override = None
     if decade and as_of:
         last = cache.get("last_date")
@@ -1398,40 +1497,63 @@ def generate_bio(cfg, cache, force=False, decade=None, continue_mode=False):
             if nick is not None:
                 nickname_override = {pid: str(nick).strip()}
                 llm.log(f"  按时代取绰号 ({as_of}, {src}): {nick!r}")
+
+    era_overrides = _era_name_diffs(cache, render_cache)
     house, fname = output_paths(cfg, render_cache, continue_mode=continue_mode, decade=decade,
                                 cutoff=as_of)
     out_dir = os.path.join(cfg.get("output_dir", ""), house)
     out_path = os.path.join(out_dir, fname)
-    if not force:
-        if decade:
-            # Decade file names carry a moving date, so existence comes from any matching file on disk.
-            pat = _decade_file_pattern(render_cache, decade)
-            if os.path.isdir(out_dir) and any(
-                    pat.match(fn) for fn in os.listdir(out_dir)):
-                llm.log(f"已存在第{decade}个十年传记, 跳过 (加 --force 重新生成)")
-                return out_path, None
-        elif os.path.exists(out_path):
-            llm.log(f"已存在, 跳过 (加 --force 重新生成): {out_path}")
-            return out_path, None
-    md, facts, articles = bio.generate_biography(render_cache, melt, cfg, out_path=out_path,
-                                                 decade=decade, as_of=as_of,
-                                                 nickname_override=nickname_override,
-                                                 campaign=_campaign_caches(cfg, cache))
-    # Persist the folder binding, binding only: an existing output_folder whose directory still exists
-    # keeps it, since rewriting it would point later lookups at a folder without cache or melts.
+    return {
+        "render_cache": render_cache,
+        "melt": melt,
+        "as_of": as_of,
+        "nickname_override": nickname_override,
+        "era_overrides": era_overrides,
+        "house": house,
+        "out_dir": out_dir,
+        "out_path": out_path,
+        "source_melts": source_melts,
+    }
+
+
+def copy_shallow_landed(melt):
+    """Shallow copy of a melt with an independent landed_titles dict so _import_title_state /
+    _merge_tail_title_flags never mutate a live melt shared with the merge loop."""
+    if not isinstance(melt, dict):
+        return melt
+    out = dict(melt)
+    lt = melt.get("landed_titles")
+    if isinstance(lt, dict):
+        lt2 = dict(lt)
+        inner = lt.get("landed_titles")
+        if isinstance(inner, dict):
+            lt2["landed_titles"] = {k: (dict(v) if isinstance(v, dict) else v)
+                                    for k, v in inner.items()}
+        if isinstance(lt.get("dynamic_templates"), list):
+            lt2["dynamic_templates"] = list(lt["dynamic_templates"])
+        out["landed_titles"] = lt2
+    return out
+
+
+def _bio_output_exists(render_cache, out_dir, out_path, decade=None):
+    """Whether the target biography Markdown already exists on disk."""
+    if decade:
+        pat = _decade_file_pattern(render_cache, decade)
+        return os.path.isdir(out_dir) and any(pat.match(fn) for fn in os.listdir(out_dir))
+    return os.path.exists(out_path)
+
+
+def _finalize_bio_output(cfg, cache, house):
+    """Persist folder binding (when missing) and refresh the campaign reading page."""
     cur_bind = cache.get("output_folder")
     cur_ok = cur_bind and os.path.isdir(os.path.join(cfg.get("output_dir", ""), cur_bind))
     if not cur_ok and cache.get("output_folder") != house:
         cache["output_folder"] = house
         path = find_cache_path(cfg, cache.get("player_id"), cache.get("playthrough_id"))
         if path:
-            # Binding only, onto the newest file: this cache was read when the task started,
-            # and a whole-cache write from it would erase a death recorded meanwhile (the
-            # lost update that kept a final biography from ever queuing).
             def _bind(cur):
-                cur_bind = cur.get("output_folder")
-                if cur_bind and os.path.isdir(
-                        os.path.join(cfg.get("output_dir", ""), cur_bind)):
+                cb = cur.get("output_folder")
+                if cb and os.path.isdir(os.path.join(cfg.get("output_dir", ""), cb)):
                     return None
                 if cur.get("output_folder") == house:
                     return None
@@ -1445,6 +1567,99 @@ def generate_bio(cfg, cache, force=False, decade=None, continue_mode=False):
             llm.log(f"阅读页已更新: {page}")
     except Exception as e:
         llm.log(f"更新阅读页失败: {e}")
+
+
+def freeze_pending_bio(cfg, cache, kind="death", decade=None, continue_mode=True,
+                       live_melt=None, force=False):
+    """Plan B Stage 1: freeze a pending biography's facts & prompt packet to `pending_bios/`.
+
+    Once frozen on disk, the task no longer needs any historical melt file. Returns the packet
+    path on success, or None if already generated or no melt is available.
+    """
+    pid = cache.get("player_id")
+    folder = cache.get("output_folder") or resolve_output_folder(cfg, cache, continue_mode)
+    pkt_path = bio_packet_path(cfg, folder, pid, kind, decade)
+    if not force and os.path.isfile(pkt_path):
+        return pkt_path
+    prep = _prepare_bio_inputs(cfg, cache, decade=decade, continue_mode=continue_mode,
+                               live_melt=live_melt)
+    if prep is None:
+        return None
+    if not force and _bio_output_exists(prep["render_cache"], prep["out_dir"],
+                                        prep["out_path"], decade=decade):
+        return None
+    t0 = time.perf_counter()
+    packet, _facts, _articles = bio.freeze_bio_packet(
+        prep["render_cache"], prep["melt"], cfg,
+        out_path=prep["out_path"], decade=decade, as_of=prep["as_of"],
+        nickname_override=prep["nickname_override"],
+        campaign=_campaign_caches(cfg, cache),
+        meta={
+            "kind": kind,
+            "decade": decade,
+            "house": prep["house"],
+            "source_melts": prep["source_melts"],
+        },
+        era_name_overrides=prep["era_overrides"],
+    )
+    bio.save_bio_packet(packet, pkt_path)
+    sz_kb = os.path.getsize(pkt_path) / 1024.0
+    label = f"第{decade}个十年" if kind == "decade" and decade else "终传"
+    llm.log(f"  [冻结] 玩家 {cache.get('player_name')} (id={pid}) {label}事实包已落盘: "
+            f"{os.path.basename(pkt_path)} ({sz_kb:.0f} KB, {time.perf_counter() - t0:.1f}s)")
+    return pkt_path
+
+
+def render_pending_bio(cfg, cache, pkt_path, force=False):
+    """Plan B Stage 2: render a biography purely from its frozen packet (zero melt reads).
+
+    Returns `(out_path, facts)` or None; removes the frozen packet once output lands on disk.
+    """
+    packet = bio.load_bio_packet(pkt_path)
+    decade = packet.get("decade")
+    meta = packet.get("meta") or {}
+    house = meta.get("house") or packet.get("output_folder") or cache.get("output_folder") or ""
+    out_path = packet.get("out_path") or ""
+    out_dir = os.path.dirname(out_path) if out_path else os.path.join(cfg.get("output_dir", ""), house)
+    if not force and out_path and _bio_output_exists(cache, out_dir, out_path, decade=decade):
+        try:
+            os.remove(pkt_path)
+        except OSError:
+            pass
+        llm.log(f"已存在对应传记, 跳过并清理冻结包: {os.path.basename(pkt_path)}")
+        return out_path, None
+    _md, facts, _articles = bio.render_bio_packet(packet, cache, cfg, out_path=out_path)
+    if house:
+        _finalize_bio_output(cfg, cache, house)
+    try:
+        os.remove(pkt_path)
+    except OSError:
+        pass
+    return out_path, facts
+
+
+def generate_bio(cfg, cache, force=False, decade=None, continue_mode=False):
+    """Generate a biography (final, living or the decade-th decade one) for a player and refresh the
+    family's index.html; returns (output path, facts) or None. The background biography thread passes
+    continue_mode=True, which resolves the output folder from the cache binding or the same campaign
+    and never creates a folder, so a death during a watch run cannot corrupt the binding."""
+    prep = _prepare_bio_inputs(cfg, cache, decade=decade, continue_mode=continue_mode)
+    if prep is None:
+        return None
+    out_path = prep["out_path"]
+    if not force and _bio_output_exists(prep["render_cache"], prep["out_dir"],
+                                        out_path, decade=decade):
+        if decade:
+            llm.log(f"已存在第{decade}个十年传记, 跳过 (加 --force 重新生成)")
+        else:
+            llm.log(f"已存在, 跳过 (加 --force 重新生成): {out_path}")
+        return out_path, None
+    _md, facts, _articles = bio.generate_biography(
+        prep["render_cache"], prep["melt"], cfg, out_path=out_path,
+        decade=decade, as_of=prep["as_of"],
+        nickname_override=prep["nickname_override"],
+        campaign=_campaign_caches(cfg, cache))
+    _finalize_bio_output(cfg, cache, prep["house"])
     return out_path, facts
 
 
@@ -1456,7 +1671,9 @@ def _process_save(cfg, save, continue_mode=False):
     so the caller records the failure and retries next round."""
     date = save["date"]
     tmp = temp_melt_path(cfg, date)
+    t_all = time.perf_counter()
     llm.log(f"  熔化 {os.path.basename(save['path'])} ({save['magic']}) ...")
+    t0 = time.perf_counter()
     try:
         melt_save(cfg, save["path"], tmp)
     except Exception as e:
@@ -1466,18 +1683,23 @@ def _process_save(cfg, save, continue_mode=False):
         except OSError:
             pass
         return None
+    dt_rakaly = time.perf_counter() - t0
     try:
+        t0 = time.perf_counter()
         melt = cl.load_melt(tmp)
+        dt_parse = time.perf_counter() - t0
         player_id = cl.find_player(melt)
         if player_id is None:
             llm.log(f"  {date}: 存档中无玩家角色, 跳过")
             return None
         melt_pt = melt.get("playthrough_id")
         # Filter by campaign: player ids are reused, and without it an old campaign's cache loads.
+        t0 = time.perf_counter()
         path0 = find_cache_path(cfg, player_id, melt_pt)
         if path0:
             flush_saves(path0)   # a background write of the same file must land before this read
         cache = cl.load_cache(path0 or "", fresh=True)  # an independent copy for extraction
+        dt_cache = time.perf_counter() - t0
         # Last gate: a campaign that still disagrees rebuilds the cache empty, so no memory or title
         # history of the old campaign enters the new one.
         if cache.get("player_id") is not None and not same_campaign(cache, melt, player_id):
@@ -1494,6 +1716,7 @@ def _process_save(cfg, save, continue_mode=False):
             except OSError:
                 pass
             return None
+        t0 = time.perf_counter()
         new_deaths = []
         ok = cl.extract_snapshot(cache, melt, date, _new_deaths=new_deaths)
         if not ok:
@@ -1513,14 +1736,33 @@ def _process_save(cfg, save, continue_mode=False):
                 cache["output_folder"] = folder
                 new_deaths = []
                 cl.extract_snapshot(cache, melt, date, _new_deaths=new_deaths)
+        dt_extract = time.perf_counter() - t0
+        t0 = time.perf_counter()
         _ingest_market_prices(cfg, folder, melt, "watch")
+        dt_market = time.perf_counter() - t0
         mp = _move_melt_into(cfg, folder, date, player_id, tmp)
-        _prebuild_melt_index(mp, melt)   # later backfills read the sidecar directly
+        _record_session_melt(folder, mp)
+        _prebuild_melt_index(mp, melt, cfg=cfg, folder=folder)   # later backfills read the sidecar directly
+        t0 = time.perf_counter()
         _recover_dead_memories(cfg, cache, new_deaths)
+        dt_recover = time.perf_counter() - t0
+        t0 = time.perf_counter()
         save_session_cache(cfg, cache, continue_mode)
+        dt_save = time.perf_counter() - t0
         llm.log(f"  并入 {date}: 玩家 {cache.get('player_name')} (id={cache.get('player_id')}), "
                 f"相关人物 {len(cache['characters'])}")
+        t0 = time.perf_counter()
         _cross_check_lineage(cfg, melt, player_id)
+        dt_lineage = time.perf_counter() - t0
+        llm.log(f"  [耗时] {date}: rakaly={dt_rakaly:.1f}s parse={dt_parse:.1f}s "
+                f"cache={dt_cache:.1f}s extract={dt_extract:.1f}s market={dt_market:.1f}s "
+                f"recover={dt_recover:.1f}s save={dt_save:.1f}s lineage={dt_lineage:.1f}s "
+                f"(总计 {time.perf_counter() - t_all:.1f}s)", detail=True)
+        # Plan B: freeze newly-triggered decade/final bio packets while `melt` is hot in memory,
+        # then prune only session-created cold melts that are no longer pinned.
+        _freeze_ready_bios(cfg, folder, cache, live_melt=melt)
+        if not cfg.get("keep_cold_melts", False):
+            _prune_cold_melts(cfg, folder, only_paths=_session_melts_of(folder))
         return player_id, melt_pt
     except Exception:
         try:
@@ -1530,7 +1772,7 @@ def _process_save(cfg, save, continue_mode=False):
         raise
 
 
-def _prebuild_melt_index(mp, melt):
+def _prebuild_melt_index(mp, melt, cfg=None, folder=None):
     """Queue the memory archive sidecar of a melt for the background worker and return at once.
 
     Backfill reads the save just before a death, so X's sidecar is needed once X+1 merges, and
@@ -1551,7 +1793,7 @@ def _prebuild_melt_index(mp, melt):
             if mp in _SIDECAR_PENDING:
                 return None
             _SIDECAR_PENDING.add(mp)
-        _SIDECAR_QUEUE.put((mp, melt))
+        _SIDECAR_QUEUE.put((mp, melt, cfg, folder))
         llm.log(f"  [边车] {os.path.basename(mp)} 记忆归档已交后台预建")
     except Exception as e:
         with _SIDECAR_LOCK:
@@ -1563,15 +1805,19 @@ def _prebuild_melt_index(mp, melt):
 def _sidecar_worker():
     """Background loop: build one queued memory archive sidecar, then take the next.
 
-    The archiver runs while the merge continues, so the melt may be archived away in the meantime
-    (its extension changes and the sidecar follows it); a vanished melt is simply skipped, since the
-    lazy path rebuilds the sidecar from the archive when a backfill asks for it."""
+    Once a sidecar lands on disk, triggers a scoped lease-GC sweep over session-created cold melts
+    so an earlier melt that was waiting solely on its sidecar can be freed promptly."""
     while True:
         item = _SIDECAR_QUEUE.get()
+        mp = None
+        cfg = folder = None
         try:
             if item is None:
                 return
-            mp, melt = item
+            if len(item) == 4:
+                mp, melt, cfg, folder = item
+            else:
+                mp, melt = item
             if not os.path.isfile(mp):
                 llm.log(f"  [边车] {os.path.basename(mp)} 期间已归档, 侧车留给回溯路径自建",
                         detail=True)
@@ -1585,10 +1831,15 @@ def _sidecar_worker():
         except Exception as e:
             llm.log(f"  [边车] 预建失败: {e}")
         finally:
-            if item is not None:
+            if mp is not None:
                 with _SIDECAR_LOCK:
-                    _SIDECAR_PENDING.discard(item[0])
+                    _SIDECAR_PENDING.discard(mp)
             _SIDECAR_QUEUE.task_done()
+            if cfg and folder and not cfg.get("keep_cold_melts", False):
+                try:
+                    _prune_cold_melts(cfg, folder, only_paths=_session_melts_of(folder))
+                except Exception:
+                    pass
 
 
 def _ensure_sidecar_worker():
@@ -1621,7 +1872,10 @@ def _recover_dead_memories(cfg, cache, new_deaths=None):
         if not before:
             continue
         mp = melt_path_for_cache(cfg, cache, before[-1])
-        if not os.path.isfile(mp):
+        # Decouple sidecar from full melt (v162): backfill succeeds as long as either a memory
+        # sidecar (`*_idx.json[.gz|.xz]`) or the full melt itself is on disk.
+        has_sidecar = any(os.path.isfile(p) for p in cl._melt_index_variants(mp))
+        if not has_sidecar and not os.path.isfile(mp):
             continue
         pending.append((cid, mp, ddate, before[-1], rec))
     if not pending:
@@ -2072,12 +2326,249 @@ def _auto_decade_bios(cfg, caches=None):
     return queued
 
 
-def _bio_worker_loop(cfg):
-    """Background loop: take a queued task (final or decade biography), generate it, then set the flag.
+# --- Plan B freezing & active-lease cold-melt GC (v162) ------------------------
 
-    Flags are flipped on the newest cache on disk rather than written from memory, so data merged
-    meanwhile survives. The queue key carries (player_id, playthrough_id), because ids are reused
-    across campaigns and generation must write to its own campaign's cache."""
+_SESSION_MELTS_LOCK = threading.Lock()
+_SESSION_MELTS = {}     # folder -> set of normpath melts created during this watch/continue run
+_FREEZE_LOCK = threading.Lock()
+
+
+def _record_session_melt(folder, mp):
+    """Remember a melt created during the current session so auto-GC never touches pre-existing
+    cold melts belonging to earlier runs."""
+    if not folder or not mp:
+        return
+    with _SESSION_MELTS_LOCK:
+        _SESSION_MELTS.setdefault(folder, set()).add(os.path.normpath(mp))
+
+
+def _session_melts_of(folder):
+    with _SESSION_MELTS_LOCK:
+        return set(_SESSION_MELTS.get(folder) or ())
+
+
+def _date_from_melt_filename(path):
+    m = re.search(r"melt_(\d+_\d{2}_\d{2})(?:_p\d+)?\.json(?:\.gz|\.xz)?$",
+                  os.path.basename(path or ""))
+    if not m:
+        return ""
+    return ".".join(str(int(x)) for x in m.group(1).split("_"))
+
+
+def _freeze_ready_bios(cfg, folder, anchor_cache, live_melt=None):
+    """Freeze any newly-triggered final or decade biographies of this campaign while `live_melt`
+    is still warm in memory, releasing their dependency on historical melts immediately."""
+    if not folder or not anchor_cache:
+        return 0
+    frozen = 0
+    caches = _campaign_caches(cfg, anchor_cache, meta_only=True)
+    with _FREEZE_LOCK:
+        for pid, meta in caches.items():
+            pt = meta.get("playthrough_id")
+            re_end = _reign_end(meta)
+            death = meta.get("player_death")
+            # 1) Final biography (death / abdication)
+            if (re_end or death) and not meta.get("bio_generated") and cfg.get("auto_bio_on_death", True):
+                if not has_pending_bio_packet(cfg, folder, pid, "death"):
+                    cpath = find_cache_path(cfg, pid, pt)
+                    if cpath:
+                        try:
+                            full = cl.load_cache(cpath)
+                            if freeze_pending_bio(cfg, full, kind="death", continue_mode=True,
+                                                  live_melt=live_melt):
+                                frozen += 1
+                        except Exception as e:
+                            llm.log(f"  [冻结失败] 终传 (id={pid}): {e}")
+                continue
+            # 2) Living player's newly-completed decades
+            if re_end or death:
+                continue
+            done = set(meta.get("bio_decades") or []) | _generated_decades_on_disk(cfg, meta)
+            todo = [k for k in _completed_decades(meta)
+                    if k not in done and not has_pending_bio_packet(cfg, folder, pid, "decade", k)]
+            if not todo:
+                continue
+            cpath = find_cache_path(cfg, pid, pt)
+            if not cpath:
+                continue
+            try:
+                full = cl.load_cache(cpath)
+            except Exception:
+                continue
+            for k in todo:
+                try:
+                    if freeze_pending_bio(cfg, full, kind="decade", decade=k,
+                                          continue_mode=True, live_melt=live_melt):
+                        frozen += 1
+                except Exception as e:
+                    llm.log(f"  [冻结失败] 第{k}个十年 (id={pid}): {e}")
+    return frozen
+
+
+def _queue_pending_bio_packets(cfg, anchor_cache):
+    """Re-enqueue any frozen Plan-B packets left on disk from an earlier interrupted run."""
+    if not anchor_cache:
+        return 0
+    folder = anchor_cache.get("output_folder")
+    if not folder:
+        return 0
+    pt = anchor_cache.get("playthrough_id")
+    pkts = list_pending_bio_packets(cfg, folder)
+    if not pkts:
+        return 0
+    _ensure_bio_worker(cfg)
+    queued = 0
+    with _BIO_LOCK:
+        for kind, pid, decade, _p in pkts:
+            qkey = ((pid, pt), kind, decade)
+            if qkey in _BIO_PENDING:
+                continue
+            _BIO_PENDING.add(qkey)
+            queued += 1
+    if queued:
+        llm.log(f"已恢复 {queued} 份未完成冻结事实包进入成文队列")
+    return queued
+
+
+def _folder_melts(cfg, folder):
+    """All melts in one campaign folder as [(path, date)], sorted by date."""
+    d = campaign_data_dir(cfg, folder)
+    pat = re.compile(r"^melt_(\d+_\d{2}_\d{2})(?:_p\d+)?\.json(?:\.gz|\.xz)?$")
+    out = []
+    if os.path.isdir(d):
+        for fn in os.listdir(d):
+            m = pat.match(fn)
+            if m:
+                dt = ".".join(str(int(x)) for x in m.group(1).split("_"))
+                out.append((os.path.join(d, fn), dt))
+    out.sort(key=lambda x: cl.date_key(x[1]))
+    return out
+
+
+def pinned_melt_dates(cfg, folder):
+    """Set of date keys (`cl.date_key`) whose full melts are still actively needed in `folder`:
+    1) the folder's newest melt (merge / manual bio / epilogue);
+    2) un-frozen pending final biographies (`last_date` + `tail_melt_candidate`);
+    3) un-frozen pending decade biographies (`decade_era_melt` + `tail_melt_candidate`);
+    4) melts currently inside the background sidecar queue."""
+    melts = _folder_melts(cfg, folder)
+    if not melts:
+        return set()
+    pinned = {cl.date_key(melts[-1][1])}
+    with _SIDECAR_LOCK:
+        for sp in _SIDECAR_PENDING:
+            dt = _date_from_melt_filename(sp)
+            if dt:
+                pinned.add(cl.date_key(dt))
+    # Scan player caches inside this campaign folder
+    d = campaign_data_dir(cfg, folder)
+    if not os.path.isdir(d):
+        return pinned
+    for fn in os.listdir(d):
+        if not (fn.startswith("player_") and fn.endswith(".json")):
+            continue
+        p = os.path.join(d, fn)
+        meta = cache_meta_of(p) or cl.load_cache(p)
+        if not meta or not meta.get("player_id"):
+            continue
+        pid = meta["player_id"]
+        re_end = _reign_end(meta)
+        death = meta.get("player_death")
+        if (re_end or death) and not meta.get("bio_generated"):
+            if not has_pending_bio_packet(cfg, folder, pid, "death"):
+                if meta.get("last_date"):
+                    pinned.add(cl.date_key(meta["last_date"]))
+                p_tail = tail_melt_candidate(cfg, meta)
+                dt_t = _date_from_melt_filename(p_tail)
+                if dt_t:
+                    pinned.add(cl.date_key(dt_t))
+        elif not (re_end or death):
+            done = set(meta.get("bio_decades") or []) | _generated_decades_on_disk(cfg, meta)
+            for k in _completed_decades(meta):
+                if k in done or has_pending_bio_packet(cfg, folder, pid, "decade", k):
+                    continue
+                as_of = _decade_cutoff(meta, k)
+                if as_of:
+                    _p_era, d_era = decade_era_melt(cfg, meta, as_of)
+                    if d_era:
+                        pinned.add(cl.date_key(d_era))
+                    p_next = tail_melt_candidate(cfg, meta, after=as_of)
+                    dt_n = _date_from_melt_filename(p_next)
+                    if dt_n:
+                        pinned.add(cl.date_key(dt_n))
+    return pinned
+
+
+def _prune_cold_melts(cfg, folder, *, only_paths=None, dry_run=False):
+    """Remove unpinned cold full melts in `folder` whose memory sidecar already exists on disk.
+
+    `only_paths` restricts deletion to a specific set of normalized paths (used during watch/continue
+    so pre-existing melts from earlier sessions are never touched silently). Returns
+    `(candidates_or_deleted_paths, bytes_freed)`."""
+    melts = _folder_melts(cfg, folder)
+    if len(melts) <= 1:
+        return [], 0
+    pinned = pinned_melt_dates(cfg, folder)
+    allow = {os.path.normpath(p) for p in only_paths} if only_paths is not None else None
+    removed = []
+    freed = 0
+    for mp, dt in melts[:-1]:  # newest melt is always kept
+        norm = os.path.normpath(mp)
+        if allow is not None and norm not in allow:
+            continue
+        if cl.date_key(dt) in pinned:
+            continue
+        # Guard: never delete a full melt until its memory sidecar exists on disk
+        if not any(os.path.isfile(p) for p in cl._melt_index_variants(mp)):
+            continue
+        try:
+            sz = os.path.getsize(mp)
+        except OSError:
+            continue
+        if not dry_run:
+            try:
+                os.remove(mp)
+                cl.melt_memo_drop(mp)
+            except OSError as e:
+                llm.log(f"  [清理失败] {os.path.basename(mp)}: {e}")
+                continue
+        removed.append(mp)
+        freed += sz
+    if removed and not dry_run:
+        llm.log(f"  [冷档清理] {folder}: 删除 {len(removed)} 份已脱离租约的旧熔件, "
+                f"释放 {freed / 1048576:.1f} MiB (边车完整保留)")
+    return removed, freed
+
+
+def step_prune(cfg, folder=None, execute=False):
+    """Inspect or delete unpinned cold melts (default dry-run; pass execute=True with `--yes`)."""
+    out_dir = cfg.get("output_dir", "")
+    folders = []
+    if folder:
+        folders = [folder]
+    elif os.path.isdir(out_dir):
+        folders = [fn for fn in sorted(os.listdir(out_dir))
+                   if os.path.isdir(os.path.join(out_dir, fn, "data"))]
+    total_n = total_bytes = 0
+    mode = "执行删除" if execute else "预演 (加 --yes 执行)"
+    llm.log(f"冷熔件清理 [{mode}]: 扫描 {len(folders)} 个战役目录")
+    for f in folders:
+        paths, freed = _prune_cold_melts(cfg, f, only_paths=None, dry_run=not execute)
+        total_n += len(paths)
+        total_bytes += freed
+        if paths:
+            llm.log(f"  {f}: {'已删' if execute else '可删'} {len(paths)} 份, "
+                    f"{freed / (1 << 30):.2f} GiB (最新档与未冻结任务受保护, 边车全留)")
+        else:
+            llm.log(f"  {f}: 无可清理熔件")
+    llm.log(f"合计: {'已删' if execute else '可删'} {total_n} 份, "
+            f"{total_bytes / (1 << 30):.2f} GiB")
+    return total_n, total_bytes
+
+
+def _bio_worker_loop(cfg):
+    """Background loop: take a queued task (final or decade biography), render from its frozen
+    Plan-B packet when available (zero melt reads), else freeze/generate directly, then set flags."""
     while True:
         key = None
         with _BIO_LOCK:
@@ -2100,6 +2591,8 @@ def _bio_worker_loop(cfg):
                 llm.log(f"  [传记] 跳过 {kind} 任务 (id={pid}): 找不到该战役的缓存文件")
                 continue
             cache = cl.load_cache(path)
+            folder = cache.get("output_folder") or ""
+            pkt_path = bio_packet_path(cfg, folder, pid, kind, decade) if folder else ""
             if kind == "death":
                 death = cache.get("player_death")
                 re_end = _reign_end(cache)
@@ -2108,12 +2601,25 @@ def _bio_worker_loop(cfg):
                     continue
                 if cache.get("bio_generated"):
                     llm.log(f"  [传记] 跳过终传 (id={pid}): 终传已生成")
+                    if pkt_path and os.path.isfile(pkt_path):
+                        try:
+                            os.remove(pkt_path)
+                        except OSError:
+                            pass
                     continue
-                out = generate_bio(cfg, cache, continue_mode=True)  # background resolves by binding
+                if pkt_path and os.path.isfile(pkt_path):
+                    out = render_pending_bio(cfg, cache, pkt_path)
+                else:
+                    # Freeze first (releases melt pin as soon as packet lands), then render
+                    fpkt = freeze_pending_bio(cfg, cache, kind="death", continue_mode=True)
+                    if fpkt and os.path.isfile(fpkt):
+                        if folder and not cfg.get("keep_cold_melts", False):
+                            _prune_cold_melts(cfg, folder, only_paths=_session_melts_of(folder))
+                        out = render_pending_bio(cfg, cache, fpkt)
+                    else:
+                        out = generate_bio(cfg, cache, continue_mode=True)
                 if out:
                     out_path, _ = out
-                    # The flag is written onto the newest file, never onto the copy this
-                    # worker read: a death or reign-end recorded meanwhile must survive.
                     def _mark_final(cur):
                         if cur.get("bio_generated"):
                             return None
@@ -2126,12 +2632,32 @@ def _bio_worker_loop(cfg):
             elif kind == "decade":
                 if cache.get("player_death") or _reign_end(cache):
                     llm.log(f"  [传记] 跳过第{decade}个十年 (id={pid}): 传主已终了，终传覆盖一生")
+                    if pkt_path and os.path.isfile(pkt_path):
+                        try:
+                            os.remove(pkt_path)
+                        except OSError:
+                            pass
                     continue  # tenure ended (death or abdication): the final biography covers it
                 if (decade in (cache.get("bio_decades") or [])
                         or decade in _generated_decades_on_disk(cfg, cache)):
                     llm.log(f"  [传记] 跳过第{decade}个十年 (id={pid}): 该十年已生成")
+                    if pkt_path and os.path.isfile(pkt_path):
+                        try:
+                            os.remove(pkt_path)
+                        except OSError:
+                            pass
                     continue  # the decade file or flag already exists, so do not generate again
-                out = generate_bio(cfg, cache, decade=decade, continue_mode=True)  # by binding
+                if pkt_path and os.path.isfile(pkt_path):
+                    out = render_pending_bio(cfg, cache, pkt_path)
+                else:
+                    fpkt = freeze_pending_bio(cfg, cache, kind="decade", decade=decade,
+                                              continue_mode=True)
+                    if fpkt and os.path.isfile(fpkt):
+                        if folder and not cfg.get("keep_cold_melts", False):
+                            _prune_cold_melts(cfg, folder, only_paths=_session_melts_of(folder))
+                        out = render_pending_bio(cfg, cache, fpkt)
+                    else:
+                        out = generate_bio(cfg, cache, decade=decade, continue_mode=True)
                 if out:
                     out_path, _ = out
 
@@ -2147,16 +2673,11 @@ def _bio_worker_loop(cfg):
                     failed = True        # no melt to render: wait out the retry backoff
         except Exception as e:
             failed = True
-            # The catch-all also logs the last traceback frames: `str(e)` alone leaves an
-            # IndexError such as "string index out of range" with no location at all.
             _tb = traceback.format_exc().strip().split("\n")
             llm.log(f"传记生成失败 (将重试): {e}"
                     + (f" | {_tb[-2].strip()} @ {_tb[-3].strip()}"
                        if len(_tb) >= 3 else ""))
         finally:
-            # Only a failed generation waits out the retry backoff. A benign skip (no death
-            # record yet, already generated, no cache) otherwise armed 300 s of silence, so a
-            # death that landed a moment later looked like it had never been detected.
             if failed:
                 with _BIO_LOCK:
                     _BIO_LAST_TRY[key] = time.monotonic()
@@ -2249,10 +2770,10 @@ def step_watch(cfg, continue_mode=False):
     # Startup performs no localization check and rebuilds no table: tables are built by hand
     # (build-tables), and an outdated one only prints a line when loaded lazily. The baseline order is
     # unchanged (baseline first) so saves written during startup are not missed.
-    # Cold melts are archived in the background every 10 minutes, on the current campaign only and at
-    # lzma preset 3 (v117 丙-5); a continue run catches up in bursts, so its archiving thread waits for
-    # _catchup and stays off the merge loop's core and disk, while watch starts archiving immediately.
-    if not continue_mode:
+    # Background xz compaction runs only in debug/retention mode (`keep_cold_melts=True`).
+    # In default production mode (v162 Plan B), newly-cooled melts are pruned once their sidecar
+    # exists and pending bio packets are frozen, eliminating the 40s/melt GIL bottleneck.
+    if not continue_mode and cfg.get("keep_cold_melts", False):
         _ensure_compact_worker(cfg)
     llm.log("监控存档中 (只处理本程序启动后保存的新存档)...")
     llm.log(f"基准时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(baseline))} "
@@ -2274,15 +2795,18 @@ def step_watch(cfg, continue_mode=False):
             continue_anchor = cache
         else:
             llm.log("续传模式: 暂无缓存, 等同 watch (首个新存档建立战役)")
-        _ensure_compact_worker(cfg)
+        if cfg.get("keep_cold_melts", False):
+            _ensure_compact_worker(cfg)
     # Startup check: continue uses the current campaign's cache; watch has no campaign yet and
     # waits until the first new save establishes one.
     if continue_anchor:
+        _queue_pending_bio_packets(cfg, continue_anchor)
         _auto_bio(cfg, _campaign_caches(cfg, continue_anchor, meta_only=True))
         _auto_decade_bios(cfg, _campaign_caches(cfg, continue_anchor, meta_only=True))
     # Monitoring loop: newest save only, session dedup, wait for a stable file, and checks
     # scoped to the current campaign
-    interval = cfg.get("poll_interval_seconds", 60)
+    interval = max(5, int(cfg.get("poll_interval_seconds", 60)))
+    max_interval = max(interval, int(cfg.get("poll_max_interval_seconds", 300)))
     last_mtime = None      # mtime of the last processed file, so one file is not handled twice
     last_date = None       # last processed date: a re-save or rotated copy of it is not merged again
     last_player = None     # player of the last processed save; a change means a new game, where the
@@ -2364,7 +2888,10 @@ def step_watch(cfg, continue_mode=False):
                 _auto_decade_bios(cfg, caches)  # every round checks pending decade biographies
         except Exception as e:
             llm.log(f"扫描异常: {e}")
-        time.sleep(interval)
+        # Smooth idle backoff: keep base interval on active/first-idle rounds, back off up to
+        # poll_max_interval_seconds when idle so late-game polling doesn't spin unnecessarily.
+        sleep_sec = interval if idle_rounds <= 2 else min(max_interval, interval * (2 ** min(idle_rounds - 2, 3)))
+        time.sleep(sleep_sec)
 
 
 def step_scan(cfg):
@@ -3262,6 +3789,13 @@ def main():
         codec = "gz" if "--gz" in sys.argv else None
         # a manual run confirms "nothing to do" with one line; the background thread stays silent
         step_compact(cfg, codec=codec, quiet_if_idle=False)
+    elif cmd == "prune":
+        # default dry-run; pass `--yes` to actually delete unpinned cold melts (sidecars stay)
+        folder = None
+        if "--folder" in sys.argv:
+            i = sys.argv.index("--folder")
+            folder = sys.argv[i + 1] if i + 1 < len(sys.argv) else None
+        step_prune(cfg, folder=folder, execute="--yes" in sys.argv)
     elif cmd == "epilogue":
         # 封档总评: pick a campaign folder (arrow keys) and write its closing assessment
         folder = None

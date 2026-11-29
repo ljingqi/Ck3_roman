@@ -31,6 +31,84 @@ import llm
 import style as _style   # hook whitelist predicate (style.hook_type_kept) and wording tables
 
 # ---------------------------------------------------------------------------
+# Fast JSON backend (optional orjson / msgspec / ujson, safe fallback to stdlib)
+# Used for caches, sidecars and frozen bio packets; `load_melt` keeps stdlib
+# `object_pairs_hook=_merge_dup_pairs` so CK3 duplicate-key semantics stay intact.
+# ---------------------------------------------------------------------------
+_FAST_JSON_NAME = "json"
+_ORJSON = None
+_MSGSPEC_JSON = None
+_UJSON = None
+try:
+    import orjson as _ORJSON  # type: ignore[import-not-found]
+    _FAST_JSON_NAME = "orjson"
+except ImportError:
+    try:
+        import msgspec.json as _MSGSPEC_JSON  # type: ignore[import-not-found]
+        _FAST_JSON_NAME = "msgspec"
+    except ImportError:
+        try:
+            import ujson as _UJSON  # type: ignore[import-not-found]
+            _FAST_JSON_NAME = "ujson"
+        except ImportError:
+            pass
+
+
+def json_backend():
+    """Name of the active JSON backend for caches, sidecars and bio packets."""
+    return _FAST_JSON_NAME
+
+
+def json_loads_bytes(raw):
+    """Parse UTF-8 JSON bytes or str via the fastest available backend."""
+    if _ORJSON is not None:
+        return _ORJSON.loads(raw)
+    if _MSGSPEC_JSON is not None:
+        return _MSGSPEC_JSON.decode(raw)
+    if _UJSON is not None:
+        return _UJSON.loads(raw)
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return json.loads(raw.decode("utf-8"))
+    return json.loads(raw)
+
+
+def json_dumps_bytes(obj):
+    """Serialize obj to compact UTF-8 JSON bytes via the fastest available backend."""
+    if _ORJSON is not None:
+        try:
+            return _ORJSON.dumps(obj, option=_ORJSON.OPT_NON_STR_KEYS)
+        except TypeError:
+            pass
+    if _MSGSPEC_JSON is not None:
+        try:
+            return _MSGSPEC_JSON.encode(obj)
+        except TypeError:
+            pass
+    if _UJSON is not None:
+        try:
+            return _UJSON.dumps(obj, ensure_ascii=False).encode("utf-8")
+        except TypeError:
+            pass
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def json_load_file(path):
+    """Read and parse a UTF-8 JSON file using the fast backend."""
+    with open(path, "rb") as fp:
+        return json_loads_bytes(fp.read())
+
+
+def json_dump_file(obj, path):
+    """Write obj as compact UTF-8 JSON to path using the fast backend."""
+    if _ORJSON is not None or _MSGSPEC_JSON is not None or _UJSON is not None:
+        data = json_dumps_bytes(obj)
+        with open(path, "wb") as fp:
+            fp.write(data)
+        return
+    with open(path, "w", encoding="utf-8") as fp:
+        json.dump(obj, fp, ensure_ascii=False, separators=(",", ":"))
+
+# ---------------------------------------------------------------------------
 # Name decoding
 # ---------------------------------------------------------------------------
 
@@ -1452,8 +1530,7 @@ def load_cache(path, fresh=False):
         if hit is not None and hit[0] == mt:
             return hit[1]
     try:
-        with open(path, encoding="utf-8") as fp:
-            cache = json.load(fp)
+        cache = json_load_file(path)
         if not fresh:
             try:
                 _CACHE_LOAD_MEMO[path] = (os.path.getmtime(path), cache)
@@ -1477,11 +1554,10 @@ def load_cache(path, fresh=False):
 def _write_cache_locked(cache, path):
     """Atomic write of one cache; the caller already holds `_save_lock(path)`.
 
-    Compact separators, since every reader uses json.load and nothing depends on indentation."""
+    Compact separators, since every reader uses json_load_file and nothing depends on indentation."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fp:
-        json.dump(cache, fp, ensure_ascii=False, separators=(",", ":"))
+    json_dump_file(cache, tmp)
     os.replace(tmp, path)  # atomic replace, prevents torn concurrent reads
 
 
@@ -5418,12 +5494,13 @@ def save_melt_index(melt_path, melt):
     path = base if low.endswith((".gz", ".xz")) else base + ".gz"
     tmp = path + ".tmp"
     idx = build_melt_index(melt)
+    payload = json_dumps_bytes(idx)
     if path.lower().endswith(".xz"):
-        with lzma.open(tmp, "wt", encoding="utf-8") as fp:
-            json.dump(idx, fp, ensure_ascii=False, separators=(",", ":"))
+        with lzma.open(tmp, "wb") as fp:
+            fp.write(payload)
     else:
-        with gzip.open(tmp, "wt", encoding="utf-8") as fp:
-            json.dump(idx, fp, ensure_ascii=False, separators=(",", ":"))
+        with gzip.open(tmp, "wb", compresslevel=6) as fp:
+            fp.write(payload)
     os.replace(tmp, path)
     return path
 
@@ -5437,7 +5514,7 @@ def load_melt_index(melt_path):
         if not os.path.isfile(p):
             continue
         try:
-            return json.loads(_read_melt_bytes(p))
+            return json_loads_bytes(_read_melt_bytes(p))
         except Exception:
             continue
     return None

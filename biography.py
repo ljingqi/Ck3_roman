@@ -4,6 +4,8 @@ enemy, household, politics); prompts carry only the clean Chinese facts facts.py
 import json
 import os
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import llm
@@ -2244,9 +2246,8 @@ def build_intro_messages(facts, cfg, articles=None):
             {"role": "user", "content": user_msg}]
 
 
-def build_lead_messages(article, facts, cache, intro, cfg):
-    """Opening-section prompt for one article: a byte-identical shared prefix (prefix-cache
-    hits), the intro block and the article's own fact and event blocks."""
+def _lead_prompt_spec(article, facts, cache, cfg):
+    """Static prompt ingredients for one article's opening section (melt/Facts-free once built)."""
     key = article["key"]
     sec = article["sections"][0]
     title = article["title"]
@@ -2262,18 +2263,43 @@ def build_lead_messages(article, facts, cache, intro, cfg):
         custom_note = style.PROMPTS["custom_start_note"]
     events_block = _key_events_block(facts, key, sec,
                                      subject=_article_subject(facts, cache, key))
+    shared = _shared_facts_block(facts, subject=article.get("subject"), key=key)
+    return {
+        "key": key,
+        "title": title,
+        "focus": article.get("focus") or article.get("theme") or "",
+        "sec_title": sec["title"],
+        "sec_req": sec["req"],
+        "sys_msg": sys_msg,
+        "shared": shared,
+        "custom_note": custom_note,
+        "subject_note": subject_note,
+        "facts_txt": facts_txt,
+        "events": f"{events_block}\n\n" if events_block else "",
+        "subject_ids": [_article_subject(facts, cache, key)],
+    }
+
+
+def _render_lead_messages(spec, intro):
+    """Assemble opening-section messages from a frozen lead spec and the generated intro."""
     # dynasty chronicles get no 【总纲】, which they would copy verbatim; their own material suffices.
-    intro_block = "" if key == "chaoju" else f"【总纲】\n{intro}\n\n"
+    intro_block = "" if spec["key"] == "chaoju" else f"【总纲】\n{intro}\n\n"
     user_msg = style.PROMPTS["lead_user"].format(
-        shared=_shared_facts_block(facts, subject=article.get("subject"), key=key),
+        shared=spec["shared"],
         intro=intro, intro_block=intro_block,
-        custom_note=custom_note, subject_note=subject_note,
-        facts=facts_txt,
-        events=(f"{events_block}\n\n" if events_block else ""),
-        title=title, focus=article.get("focus") or article.get("theme") or "",
-        sec_title=sec["title"], sec_req=sec["req"])
-    return [{"role": "system", "content": sys_msg},
+        custom_note=spec["custom_note"], subject_note=spec["subject_note"],
+        facts=spec["facts_txt"],
+        events=spec["events"],
+        title=spec["title"], focus=spec["focus"],
+        sec_title=spec["sec_title"], sec_req=spec["sec_req"])
+    return [{"role": "system", "content": spec["sys_msg"]},
             {"role": "user", "content": user_msg}]
+
+
+def build_lead_messages(article, facts, cache, intro, cfg):
+    """Opening-section prompt for one article: a byte-identical shared prefix (prefix-cache
+    hits), the intro block and the article's own fact and event blocks."""
+    return _render_lead_messages(_lead_prompt_spec(article, facts, cache, cfg), intro)
 
 
 def _subject_note(article, facts):
@@ -2286,9 +2312,8 @@ def _subject_note(article, facts):
         subject=subj, protagonist=(facts["protagonist"] or {}).get("name") or "")
 
 
-def build_section_messages(article, section, facts, cache, lead_text, cfg):
-    """Mid-section prompt: the opening section fed back as a prefix+tail digest instead of the full
-    【总纲】 text, with 【本板块大事】 anchoring the tail."""
+def _section_prompt_spec(article, section, facts, cache, cfg):
+    """Static prompt ingredients for one mid-section (melt/Facts-free once built)."""
     key = article["key"]
     title = article["title"]
     style_name = facts.get("bio_style") or "east"
@@ -2305,17 +2330,47 @@ def build_section_messages(article, section, facts, cache, lead_text, cfg):
                                          subject=_article_subject(facts, cache, key))
     # dynasty-split sections need a shorter hand-off, else the model rewrites the whole dynasty summary
     _dg_limit, _dg_tail = (120, 90) if key == "chaoju" else (260, 180)
+    shared = _shared_facts_block(facts, subject=article.get("subject"), key=key)
+    return {
+        "key": key,
+        "sec_key": section["key"],
+        "title": title,
+        "focus": article.get("focus") or article.get("theme") or "",
+        "sec_title": section["title"],
+        "sec_req": section["req"],
+        "lead_title": article["sections"][0]["title"],
+        "sys_msg": sys_msg,
+        "shared": shared,
+        "subject_note": subject_note,
+        "facts_txt": facts_txt,
+        "events": f"{events_block}\n\n" if events_block else "",
+        "dg_limit": _dg_limit,
+        "dg_tail": _dg_tail,
+        "subject_ids": (list(section.get("members") or [])
+                        or [_article_subject(facts, cache, key)]),
+    }
+
+
+def _render_section_messages(spec, lead_text):
+    """Assemble mid-section messages from a frozen section spec and the generated opening."""
     user_msg = style.PROMPTS["mid_user"].format(
-        shared=_shared_facts_block(facts, subject=article.get("subject"), key=key),
-        subject_note=subject_note, facts=facts_txt,
-        events=(f"{events_block}\n\n" if events_block else ""),
-        title=title, focus=article.get("focus") or article.get("theme") or "",
-        sec_title=section["title"], sec_req=section["req"],
-        lead_title=article["sections"][0]["title"],
-        lead_digest=_lead_digest(lead_text, limit=_dg_limit, tail=_dg_tail,
-                                 facts_text=facts_txt))
-    return [{"role": "system", "content": sys_msg},
+        shared=spec["shared"],
+        subject_note=spec["subject_note"], facts=spec["facts_txt"],
+        events=spec["events"],
+        title=spec["title"], focus=spec["focus"],
+        sec_title=spec["sec_title"], sec_req=spec["sec_req"],
+        lead_title=spec["lead_title"],
+        lead_digest=_lead_digest(lead_text, limit=spec["dg_limit"], tail=spec["dg_tail"],
+                                 facts_text=spec["facts_txt"]))
+    return [{"role": "system", "content": spec["sys_msg"]},
             {"role": "user", "content": user_msg}]
+
+
+def build_section_messages(article, section, facts, cache, lead_text, cfg):
+    """Mid-section prompt: the opening section fed back as a prefix+tail digest instead of the full
+    【总纲】 text, with 【本板块大事】 anchoring the tail."""
+    return _render_section_messages(
+        _section_prompt_spec(article, section, facts, cache, cfg), lead_text)
 
 
 # ---------------------------------------------------------------------------
@@ -3133,26 +3188,29 @@ def _strip_intro_head(intro):
     return "\n".join(lines[i:]).strip()
 
 
-def _assemble(facts, intro, leads, sections, articles):
-    parts = [f"# 《{facts['protagonist']['name']}传》"]
-    p = facts["protagonist"]
-    house = _house_text(facts)
+def _assemble_span(facts):
+    """Byline status span for _assemble (uses Facts.date when bound, else fmt_cn_date)."""
     _fi = facts.get("_facts")
     _date = _fi.date if _fi is not None else llm.fmt_cn_date
     death = facts.get("player_death")
     re_end = facts.get("reign_end")            # abdication/retirement outranks the death record
-    span = ""
     if re_end:
-        span = f"{re_end.get('reason_zh') or '让位'}，此为终传"
-    elif death:
-        span = f"死于{_date(death.get('date'))}，此为终传"
-    else:
-        cutoff = facts.get("as_of") or facts.get("last_date")
-        span = f"截至{_date(cutoff or '?')}"
-    parts.append(f"> 家族：{house}｜人物：{p.get('name')}｜{span}")
-    parts.append("")
-    # _strip_intro_head drops the model-written head, leaving the programmatic title and byline above.
-    parts.append(_strip_intro_head(intro))
+        return f"{re_end.get('reason_zh') or '让位'}，此为终传"
+    if death:
+        return f"死于{_date(death.get('date'))}，此为终传"
+    cutoff = facts.get("as_of") or facts.get("last_date")
+    return f"截至{_date(cutoff or '?')}"
+
+
+def _assemble_from_parts(protagonist_name, house, span, appendix, intro, leads, sections, articles):
+    """Assemble full biography Markdown from precomputed header fields and generated sections."""
+    parts = [
+        f"# 《{protagonist_name}传》",
+        f"> 家族：{house}｜人物：{protagonist_name}｜{span}",
+        "",
+        # _strip_intro_head drops the model-written head, leaving the programmatic title and byline above.
+        _strip_intro_head(intro),
+    ]
     for i, a in enumerate(articles, 1):
         parts.append("")
         parts.append("---")
@@ -3163,19 +3221,28 @@ def _assemble(facts, intro, leads, sections, articles):
         for s in a["sections"][1:]:
             parts.append("")
             parts.append(sections[(a["key"], s["key"])])
-    # The appendix belongs to every terminal article, whether it ends in death or in a
-    # non-death exit (abdication / deposition / going landless): the genealogy and the
-    # timeline come from facts and carry no death-only field. Regenerating a terminal
-    # article after a later death record is deliberately skipped - too expensive - so the
-    # exit-version appendix is the one that stays.
-    if death or re_end:
+    if appendix:
         parts.append("")
         parts.append("---")
         parts.append("")
         parts.append(f"## {len(articles) + 1}、终传附录")
         parts.append("")
-        parts.append(_appendix_text(facts))
+        parts.append(appendix)
     return "\n".join(parts)
+
+
+def _assemble(facts, intro, leads, sections, articles):
+    p = facts["protagonist"]
+    house = _house_text(facts)
+    span = _assemble_span(facts)
+    death = facts.get("player_death")
+    re_end = facts.get("reign_end")
+    # The appendix belongs to every terminal article, whether it ends in death or in a
+    # non-death exit (abdication / deposition / going landless): the genealogy and the
+    # timeline come from facts and carry no death-only field.
+    appendix = _appendix_text(facts) if (death or re_end) else ""
+    return _assemble_from_parts(p.get("name") or "", house, span, appendix,
+                                intro, leads, sections, articles)
 
 
 def _appendix_text(facts):
@@ -4188,110 +4255,101 @@ def reign_start(cache):
     return ""
 
 
-def generate_biography(cache, melt, cfg, out_path=None, decade=None, as_of=None,
-                       nickname_override=None, campaign=None):
-    """Generate the biography Markdown, write it to out_path, return (md_text, facts, articles).
-    decade/as_of pick the data cutoff at a decade end; nickname_override {cid: nickname}; campaign {player_id: cache}."""
-    names_path = _names_path(cfg, cache)
-    facts = F.build_facts(cache, melt, names_path, as_of=as_of, decade=decade,
-                          nickname_override=nickname_override, campaign=campaign)
-    articles = build_articles(facts, cache, cfg)
+BIO_PACKET_SCHEMA = 1
 
-    intro_cfg = dict(cfg)
-    intro_cfg["max_tokens"] = min(cfg.get("max_tokens", 12800), 4000)
-    intro = llm.call_deepseek(build_intro_messages(facts, cfg, articles),
-                              intro_cfg).strip()
-    intro = llm.clean_number_spaces(intro)
-    intro = llm.normalize_zh_punct(intro)
-    # the intro is injected verbatim into every article lead, so kin-word slips are corrected first
-    intro = _fix_kin_roles(intro, facts, cache, subject_ids=[facts.get("player_id")])
-    intro = _fix_person_names(intro, facts, cache)
 
-    sec_cfg = dict(cfg)
-    sec_cfg["max_tokens"] = min(cfg.get("max_tokens", 12800), 8000)
+class _FrozenFactsStub:
+    """Minimal Facts-compatible stub used when rendering a frozen bio packet without any melt.
 
-    def _draft_section(msg, sec_title, article_title, subject_ids=None):
-        """Draft one section body, then check it with _tail_issue: a dangling bracket or
-        unclosed emphasis means upstream truncation, so regenerate once, else trim the tail.
-        `subject_ids` are the people this section is about: a possessive kin word with no nameable
-        possessor (「孩子的妹妹」) belongs to them, not to the protagonist (`_fix_kin_roles`)."""
-        def _one(text):
-            body = _fix_kin_roles(
-                _normalize_section(text, sec_title, article_title), facts, cache,
-                subject_ids=subject_ids)
-            body = _fix_person_names(body, facts, cache)
-            return body, _tail_issue(body)
+    Supplies the exact two hooks post-processing (`_fix_kin_roles` / `_fix_person_names`) uses:
+    `_kin_rev_index()` over the cache character table and `kin_chain_words_for(cid, subj)` from
+    the frozen dictionary captured at trigger time.
+    """
 
-        body, issue = _one(llm.call_deepseek(msg, sec_cfg).strip())
-        if not issue:
-            return body
-        llm.log(f"板块《{sec_title}》末尾不完整 ({issue}) — 重生成一次")
-        body2, issue2 = _one(llm.call_deepseek(msg, sec_cfg).strip())
-        if not issue2:
-            return body2
-        llm.log(f"板块《{sec_title}》重生成后仍不完整 ({issue2}) — 裁尾部残迹, 该板块请复核")
-        b1, _ = _trim_dangling_tail(body)
-        b2, _ = _trim_dangling_tail(body2)
-        return b2 if len(b2) >= len(b1) else b1
+    def __init__(self, kin_chains, cache):
+        self._kin_chains = kin_chains or {}
+        self.cache = cache if isinstance(cache, dict) else {"characters": {}}
+        self._kin_rev = None
 
-    def _gen_lead(article):
+    def _kin_rev_index(self):
+        if self._kin_rev is None:
+            self._kin_rev = F.kin_rev_index(self.cache.get("characters") or {})
+        return self._kin_rev
+
+    def kin_chain_words_for(self, cid, subj=None, paths=False):
+        if subj is None:
+            subj = self.cache.get("player_id")
+        if subj is None or cid is None:
+            return ()
         try:
-            msg = build_lead_messages(article, facts, cache, intro, cfg)
-            body = _draft_section(msg, article["sections"][0]["title"],
-                                  article["title"],
-                                  subject_ids=[_article_subject(facts, cache,
-                                                                article["key"])])
-            body = re.sub(r"(?<!\n)\n(?!\n)", "\n\n", body)
-            return article["key"], body
-        except Exception as e:
-            llm.log(f"首段《{article['title']}》生成失败: {e}")
-            return (article["key"],
-                    f"### {article['sections'][0]['title']}\n\n(本板块生成失败)")
+            key = f"{int(subj)}:{int(cid)}"
+        except (TypeError, ValueError):
+            return ()
+        return tuple(self._kin_chains.get(key) or ())
 
-    leads = {}
-    with ThreadPoolExecutor(max_workers=len(articles)) as ex:
-        futures = [ex.submit(_gen_lead, a) for a in articles]
-        for fut in futures:
-            k, body = fut.result()
-            leads[k] = body
 
-    def _gen_section(article, section):
-        try:
-            msg = build_section_messages(article, section, facts, cache,
-                                         leads[article["key"]], cfg)
-            body = _draft_section(msg, section["title"], article["title"],
-                                  subject_ids=(list(section.get("members") or [])
-                                               or [_article_subject(facts, cache,
-                                                                    article["key"])]))
-            return article["key"], section["key"], body
-        except Exception as e:
-            llm.log(f"板块《{section['title']}》生成失败: {e}")
-            return (article["key"], section["key"],
-                    f"### {section['title']}\n\n(本板块生成失败)")
+def _collect_frozen_kin_chains(facts, cache, articles):
+    """Precompute `fi.kin_chain_words_for(cid, subj, paths=False)` for every (possessor, relative)
+    pair `_fix_kin_roles` can query, so post-processing after melt deletion stays byte-identical."""
+    fi = (facts or {}).get("_facts")
+    pid = (cache or {}).get("player_id") or (facts or {}).get("player_id")
+    if fi is None or pid is None:
+        return {}, {}
+    chars = (cache or {}).get("characters") or {}
+    fam = (chars.get(str(pid)) or {}).get("family") or {}
+    rel_ids = set()
+    for key in ("primary_spouse", "spouse", "ever_spouses", "former_spouses",
+                "concubine", "former_concubines", "father", "mother", "child", "siblings"):
+        for x in (fam.get(key) or []):
+            if isinstance(x, int):
+                rel_ids.add(x)
+    poss_ids = set(rel_ids) | {int(pid)}
+    for a in (articles or []):
+        sub = _article_subject(facts, cache, a["key"])
+        if isinstance(sub, int):
+            poss_ids.add(sub)
+        for s in (a.get("sections") or []):
+            for m in (s.get("members") or []):
+                if isinstance(m, int):
+                    poss_ids.add(m)
+    kin_chains = {}
+    for p in sorted(poss_ids):
+        for cc in sorted(rel_ids):
+            if p == cc:
+                continue
+            ch = _kin_chain_for(fi, cc, p)
+            if ch:
+                kin_chains[f"{p}:{cc}"] = ch
+    # Slim fallback character subset (in case the live cache is absent or lacks era names)
+    keep_ids = set(poss_ids) | set(rel_ids)
+    # One-hop expansion so F.kin_word over the fallback subset still resolves siblings/parents/kids
+    for cid in list(keep_ids):
+        cf = (chars.get(str(cid)) or {}).get("family") or {}
+        for key in ("father", "mother", "child", "siblings", "primary_spouse", "spouse"):
+            for x in (cf.get(key) or []):
+                if isinstance(x, int):
+                    keep_ids.add(x)
+    slim_chars = {}
+    for cid in sorted(keep_ids):
+        rec = chars.get(str(cid))
+        if not isinstance(rec, dict):
+            continue
+        slim_chars[str(cid)] = {
+            k: rec.get(k)
+            for k in ("id", "name_zh", "name_full", "birth", "female", "family", "death")
+            if k in rec
+        }
+    return kin_chains, slim_chars
 
-    sections = {}
-    jobs = [(a, s) for a in articles for s in a["sections"][1:]]
-    if jobs:
-        with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
-            futures = [ex.submit(_gen_section, a, s) for a, s in jobs]
-            for fut in futures:
-                ak, sk, body = fut.result()
-                sections[(ak, sk)] = body
 
-    md = _assemble(facts, intro, leads, sections, articles)
-    # post-process fallback (idempotent): drop the protagonist's own roster line from the assassins article
-    md, _n_dropped = _drop_subject_roster_lines(md, facts, articles)
-    # final punctuation pass over the body only; the machine-readable header keeps its half-width colons
-    md = llm.normalize_zh_punct(md)
-    # squeeze adjacent duplicate words again over assembly seams; whitelist in _dedup_adjacent_words
-    md = _dedup_adjacent_words(md)
+def _emit_build_diagnostics(cfg):
+    """Flush localization / trait-name / sanitize diagnostics right after F.build_facts."""
     try:
         n = F.L.write_miss_report(cfg)
         if n:
             llm.log(f"本地化未命中键 {n} 个已记入 logs/loc_miss.log")
     except Exception:
         pass
-    # unresolved trait display names land in the same audit log, so traits added by a new mod stay visible
     try:
         miss = F.trait_name_miss_report()
         if miss:
@@ -4309,44 +4367,292 @@ def generate_biography(cache, melt, cfg, out_path=None, decade=None, as_of=None,
     if st.get("lines"):
         llm.log(f"干净事实兜底共丢弃 {st['lines']} 行 (含裸键), 样例: "
                 f"{st.get('samples', [])[:3]}")
-    # header comment keeps only the fields htmlview needs; a missing reign falls back to the birth year, so
-    # the reading page can still sort and label the character.
-    pp = facts["protagonist"] or {}
-    person = pp.get("name") or facts.get("player_name") or ""
-    # the header stays on the raw game year: htmlview parses and sorts on it
+
+
+def _build_bio_header(facts, cache, decade=None):
+    """Build the machine-readable HTML comment header consumed by htmlview."""
+    pp = (facts or {}).get("protagonist") or {}
+    person = pp.get("name") or (facts or {}).get("player_name") or ""
     birth_raw = pp.get("birth_raw")
     birth = f"{birth_raw}年" if birth_raw else (pp.get("birth") or "")
     reign = reign_start(cache)
     if decade:
         piece = f"第{decade}个十年传记"
-    elif facts.get("player_death") or facts.get("reign_end"):
+    elif (facts or {}).get("player_death") or (facts or {}).get("reign_end"):
         piece = "终传"                    # abdication save keeps the same piece name
     else:
         piece = "传记"
-    # v122: a final piece may end in a death or in a non-death exit (abdication / deposition /
-    # going landless), so the machine-readable token is written here; the reading page writes
-    # 「死于」 only when it reads 卒, and names the exit word otherwise.
     ending = ""
     if piece == "终传":
-        if facts.get("player_death"):
+        if (facts or {}).get("player_death"):
             ending = "卒"
         else:
-            ending = (facts.get("reign_end") or {}).get("word_zh") or "让位"
-    header = (f"<!-- 人物: {person} | 人物ID: {facts.get('player_id')}"
-              + (f" | 战役ID: {cache.get('playthrough_id')}"
-                 if cache.get("playthrough_id") else "")
-              + (f" | 出生: {birth}" if birth else "")
-              + (f" | 执政: {reign}" if reign else "")
-              + f" | 篇目: {piece}"
-              + (f" | 终局: {ending}" if ending else "")
-              + (f" | 十年: {decade}" if decade else "")
-              + " -->\n\n")
-    if out_path:
-        os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as fp:
+            ending = ((facts or {}).get("reign_end") or {}).get("word_zh") or "让位"
+    return (f"<!-- 人物: {person} | 人物ID: {(facts or {}).get('player_id')}"
+            + (f" | 战役ID: {cache.get('playthrough_id')}"
+               if (cache or {}).get("playthrough_id") else "")
+            + (f" | 出生: {birth}" if birth else "")
+            + (f" | 执政: {reign}" if reign else "")
+            + f" | 篇目: {piece}"
+            + (f" | 终局: {ending}" if ending else "")
+            + (f" | 十年: {decade}" if decade else "")
+            + " -->\n\n")
+
+
+def freeze_bio_packet(cache, melt, cfg, out_path=None, decade=None, as_of=None,
+                      nickname_override=None, campaign=None, meta=None,
+                      era_name_overrides=None):
+    """Stage 1 (Plan B): build facts, articles and every melt-dependent prompt/postprocess table
+    right at trigger time, returning `(packet, facts, articles)`.
+
+    `packet` is 100% JSON-serializable and needs no melt file to render the final biography.
+    """
+    names_path = _names_path(cfg, cache)
+    facts = F.build_facts(cache, melt, names_path, as_of=as_of, decade=decade,
+                          nickname_override=nickname_override, campaign=campaign)
+    articles = build_articles(facts, cache, cfg)
+    intro_messages = build_intro_messages(facts, cfg, articles)
+    lead_specs = {a["key"]: _lead_prompt_spec(a, facts, cache, cfg) for a in articles}
+    section_specs = {}
+    for a in articles:
+        for s in a["sections"][1:]:
+            section_specs[f"{a['key']}::{s['key']}"] = _section_prompt_spec(
+                a, s, facts, cache, cfg)
+    kin_chains, slim_chars = _collect_frozen_kin_chains(facts, cache, articles)
+    death = facts.get("player_death")
+    re_end = facts.get("reign_end")
+    appendix_text = _appendix_text(facts) if (death or re_end) else ""
+    header = _build_bio_header(facts, cache, decade=decade)
+    _emit_build_diagnostics(cfg)
+
+    pp = facts.get("protagonist") or {}
+    post_facts = {
+        "player_id": facts.get("player_id"),
+        "player_name": facts.get("player_name"),
+        "protagonist": pp,
+        "characters": facts.get("characters") or {},
+        "killed": facts.get("killed") or [],
+        "player_death": death,
+        "reign_end": re_end,
+        "as_of": facts.get("as_of"),
+        "last_date": facts.get("last_date"),
+        "bio_style": facts.get("bio_style"),
+        "genealogy_tree": facts.get("genealogy_tree") or {},
+    }
+    articles_slim = [
+        {
+            "key": a["key"],
+            "title": a["title"],
+            "subject": a.get("subject"),
+            "focus": a.get("focus"),
+            "theme": a.get("theme"),
+            "sections": [
+                {k: s[k] for k in ("key", "title", "members") if k in s}
+                for s in (a.get("sections") or [])
+            ],
+        }
+        for a in articles
+    ]
+    packet = {
+        "schema": BIO_PACKET_SCHEMA,
+        "frozen_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "meta": dict(meta or {}),
+        "player_id": cache.get("player_id"),
+        "playthrough_id": cache.get("playthrough_id"),
+        "output_folder": cache.get("output_folder"),
+        "decade": decade,
+        "as_of": as_of,
+        "out_path": out_path,
+        "protagonist_name": pp.get("name") or "",
+        "house_text": _house_text(facts),
+        "assemble_span": _assemble_span(facts),
+        "appendix_text": appendix_text,
+        "header": header,
+        "intro_messages": intro_messages,
+        "lead_specs": lead_specs,
+        "section_specs": section_specs,
+        "articles": articles_slim,
+        "postprocess_facts": post_facts,
+        "kin_chains": kin_chains,
+        "era_name_overrides": dict(era_name_overrides or {}),
+        "fallback_cache": {
+            "player_id": cache.get("player_id"),
+            "playthrough_id": cache.get("playthrough_id"),
+            "sources": list(cache.get("sources") or []),
+            "played_legacy": list(cache.get("played_legacy") or []),
+            "characters": slim_chars,
+        },
+    }
+    return packet, facts, articles
+
+
+def save_bio_packet(packet, path):
+    """Atomically write a frozen bio packet JSON file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    cl.json_dump_file(packet, tmp)
+    os.replace(tmp, path)
+    return path
+
+
+def load_bio_packet(path):
+    """Load a frozen bio packet JSON file."""
+    return cl.json_load_file(path)
+
+
+def _apply_era_name_overrides(cache, overrides):
+    """Return a shallow cache copy whose affected characters carry the frozen era names."""
+    if not overrides or not isinstance(cache, dict):
+        return cache
+    chars = cache.get("characters") or {}
+    out_chars = dict(chars)
+    changed = False
+    for cid_s, ov in overrides.items():
+        if not isinstance(ov, dict):
+            continue
+        base = out_chars.get(str(cid_s))
+        if isinstance(base, dict):
+            rec = dict(base)
+            rec.update(ov)
+            out_chars[str(cid_s)] = rec
+            changed = True
+    if not changed:
+        return cache
+    view = dict(cache)
+    view["characters"] = out_chars
+    return view
+
+
+def render_bio_packet(packet, cache, cfg, out_path=None, _live_facts=None):
+    """Stage 2 (Plan B): generate biography prose purely from a frozen packet (zero melt reads).
+
+    Returns `(md_text, facts_dict, articles)`. When called inline by `generate_biography`,
+    `_live_facts` passes the bound Facts dict so the return value stays identical to before.
+    """
+    if cache is None or not (cache.get("characters") or {}):
+        render_cache = packet.get("fallback_cache") or {"characters": {}}
+    else:
+        render_cache = _apply_era_name_overrides(cache, packet.get("era_name_overrides"))
+
+    if _live_facts is not None:
+        facts = _live_facts
+    else:
+        facts = dict(packet.get("postprocess_facts") or {})
+        facts["_facts"] = _FrozenFactsStub(packet.get("kin_chains") or {}, render_cache)
+
+    articles = packet.get("articles") or []
+    lead_specs = packet.get("lead_specs") or {}
+    section_specs = packet.get("section_specs") or {}
+
+    intro_cfg = dict(cfg)
+    intro_cfg["max_tokens"] = min(cfg.get("max_tokens", 12800), 4000)
+    intro = llm.call_deepseek(packet["intro_messages"], intro_cfg).strip()
+    intro = llm.clean_number_spaces(intro)
+    intro = llm.normalize_zh_punct(intro)
+    # the intro is injected verbatim into every article lead, so kin-word slips are corrected first
+    intro = _fix_kin_roles(intro, facts, render_cache, subject_ids=[facts.get("player_id")])
+    intro = _fix_person_names(intro, facts, render_cache)
+
+    sec_cfg = dict(cfg)
+    sec_cfg["max_tokens"] = min(cfg.get("max_tokens", 12800), 8000)
+
+    def _draft_section(msg, sec_title, article_title, subject_ids=None):
+        """Draft one section body, then check it with _tail_issue: a dangling bracket or
+        unclosed emphasis means upstream truncation, so regenerate once, else trim the tail."""
+        def _one(text):
+            body = _fix_kin_roles(
+                _normalize_section(text, sec_title, article_title), facts, render_cache,
+                subject_ids=subject_ids)
+            body = _fix_person_names(body, facts, render_cache)
+            return body, _tail_issue(body)
+
+        body, issue = _one(llm.call_deepseek(msg, sec_cfg).strip())
+        if not issue:
+            return body
+        llm.log(f"板块《{sec_title}》末尾不完整 ({issue}) — 重生成一次")
+        body2, issue2 = _one(llm.call_deepseek(msg, sec_cfg).strip())
+        if not issue2:
+            return body2
+        llm.log(f"板块《{sec_title}》重生成后仍不完整 ({issue2}) — 裁尾部残迹, 该板块请复核")
+        b1, _ = _trim_dangling_tail(body)
+        b2, _ = _trim_dangling_tail(body2)
+        return b2 if len(b2) >= len(b1) else b1
+
+    def _gen_lead(article):
+        try:
+            spec = lead_specs[article["key"]]
+            msg = _render_lead_messages(spec, intro)
+            body = _draft_section(msg, spec["sec_title"], spec["title"],
+                                  subject_ids=spec.get("subject_ids"))
+            body = re.sub(r"(?<!\n)\n(?!\n)", "\n\n", body)
+            return article["key"], body
+        except Exception as e:
+            llm.log(f"首段《{article['title']}》生成失败: {e}")
+            return (article["key"],
+                    f"### {article['sections'][0]['title']}\n\n(本板块生成失败)")
+
+    leads = {}
+    if articles:
+        with ThreadPoolExecutor(max_workers=len(articles)) as ex:
+            futures = [ex.submit(_gen_lead, a) for a in articles]
+            for fut in futures:
+                k, body = fut.result()
+                leads[k] = body
+
+    def _gen_section(article, section):
+        try:
+            spec = section_specs[f"{article['key']}::{section['key']}"]
+            msg = _render_section_messages(spec, leads[article["key"]])
+            body = _draft_section(msg, spec["sec_title"], spec["title"],
+                                  subject_ids=spec.get("subject_ids"))
+            return article["key"], section["key"], body
+        except Exception as e:
+            llm.log(f"板块《{section['title']}》生成失败: {e}")
+            return (article["key"], section["key"],
+                    f"### {section['title']}\n\n(本板块生成失败)")
+
+    sections = {}
+    jobs = [(a, s) for a in articles for s in a["sections"][1:]]
+    if jobs:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+            futures = [ex.submit(_gen_section, a, s) for a, s in jobs]
+            for fut in futures:
+                ak, sk, body = fut.result()
+                sections[(ak, sk)] = body
+
+    md = _assemble_from_parts(
+        packet.get("protagonist_name") or "",
+        packet.get("house_text") or "",
+        packet.get("assemble_span") or "",
+        packet.get("appendix_text") or "",
+        intro, leads, sections, articles,
+    )
+    # post-process fallback (idempotent): drop the protagonist's own roster line from the assassins article
+    md, _n_dropped = _drop_subject_roster_lines(md, facts, articles)
+    # final punctuation pass over the body only; the machine-readable header keeps its half-width colons
+    md = llm.normalize_zh_punct(md)
+    # squeeze adjacent duplicate words again over assembly seams; whitelist in _dedup_adjacent_words
+    md = _dedup_adjacent_words(md)
+
+    target_out = out_path if out_path is not None else packet.get("out_path")
+    header = packet.get("header") or ""
+    if target_out:
+        os.makedirs(os.path.dirname(target_out), exist_ok=True)
+        with open(target_out, "w", encoding="utf-8") as fp:
             fp.write(header + md.rstrip() + "\n")
-        llm.log(f"传记已生成: {out_path}")
-        _write_genealogy_tree(facts, out_path)
+        llm.log(f"传记已生成: {target_out}")
+        _write_genealogy_tree(facts, target_out)
+    return md, facts, articles
+
+
+def generate_biography(cache, melt, cfg, out_path=None, decade=None, as_of=None,
+                       nickname_override=None, campaign=None):
+    """Generate the biography Markdown, write it to out_path, return (md_text, facts, articles).
+    decade/as_of pick the data cutoff at a decade end; nickname_override {cid: nickname}; campaign {player_id: cache}."""
+    packet, facts, articles = freeze_bio_packet(
+        cache, melt, cfg, out_path=out_path, decade=decade, as_of=as_of,
+        nickname_override=nickname_override, campaign=campaign)
+    md, _f, _a = render_bio_packet(packet, cache, cfg, out_path=out_path, _live_facts=facts)
     return md, facts, articles
 
 
