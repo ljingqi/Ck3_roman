@@ -752,7 +752,7 @@ def _compose_chaoju(sec_key, sig):
         head = f"本节{step}专写{names}"
     else:
         head = f"本节{step}写此时段历代"
-    bits = ["依次写清诸位统治者的继位缘由、在位长短与结局，记述简略的先君数语带过，重心落在关键易主与世运起伏"]
+    bits = ["依次写清诸位统治者的继位缘由、在位长短与结局，事迹较少的先君数语带过，重心落在关键易主与世运起伏"]
     if sig.get("has_wars"):
         bits.append("把本节所涉战事的兴兵、应战与胜负织入对应君主的任内")
     if sig.get("is_last"):
@@ -869,7 +869,7 @@ def _compose_shihuo(sec_key, sig):
     ]
     if sig.get("has_sharp_swing"):
         bits.append("对大起大落的品类着重写出价势剧震背后的市面张力")
-    bits.append("以自然凝练的史家断语点明各货长期走势，保持精确数目而化账目为世相")
+    bits.append("以自然凝练的断语点明各货长期走势，保持精确数目而化账目为世相")
     return _join_cn(bits, "，") + "。"
 
 

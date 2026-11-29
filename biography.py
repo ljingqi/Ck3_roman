@@ -3103,6 +3103,9 @@ def _normalize_section(text, sec_title, article_title=""):
         if stripped.startswith("太史公曰") or stripped.startswith("史家按"):
             out.append("")  # blank line holds the paragraph spacing
             continue
+        if not any(x.strip() for x in out) and re.match(
+                r"^《[^》]+》\s*[·・]\s*《?[^》]+》?$", stripped):
+            continue
         for marker in ("太史公曰", "史家按"):
             if marker in s:
                 s = s.split(marker, 1)[0].rstrip().rstrip("，")

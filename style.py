@@ -38,9 +38,10 @@ RULES = {
     # rendered by the facts layer, and anything the program can enforce stays out
     # of the prompt.
     "craft_grounding": (
-        "「以事为骨」：文中人物的名号、亲缘、时地、官爵、死因与数目一律依循给定的生平事迹；"
+        "「以事为骨」：文中人物的名号、亲缘、时地、官爵、死因与数目一律依循给定的生平事迹，"
+        "年代与数目沿用阿拉伯数字（如974年、6.42）；"
         "神情、场景与心绪从人物既有的性情、身份与处境中自然生发，"
-        "记述简略之处顺势以简笔留白，以节制显出分量。"
+        "行文紧贴既有人事，于凝练克制处见分量。"
     ),
     "craft_pacing": (
         "「笔法有疏密」：关键转折与冲突展成有血有肉的具体场面，"
@@ -370,10 +371,10 @@ PROMPTS = {
         "{shared}\n\n"
         "{theme}全传共{n_articles}篇，篇目如下：\n{preview}\n\n"
         "【约稿说明】\n"
-        "篇目：《{name}传》·总纲（家族：{house}｜{span_cn}）\n"
+        "本篇为《{name}传》总纲（家族：{house}｜{span_cn}）。\n"
         "写法：{intro_brief}\n"
         "篇幅：正文约350–550字，分两至三段，以空行自然分段。\n"
-        "直接落笔成文，使用现代汉语书面语。"
+        "直接从正文第一句写起，使用现代汉语书面语。"
     ),
     "preview_fallback": (
         "一、《本纪·{name}》——人物生平\n"
@@ -395,11 +396,11 @@ PROMPTS = {
         "{intro_block}"
         "{custom_note}{subject_note}【本节事迹】\n{facts}\n\n"
         "{events}【约稿说明】\n"
-        "篇目：《{title}》·《{sec_title}》\n"
+        "本节为《{title}》的《{sec_title}》。\n"
         "笔调：{genre_voice}\n"
         "写法：{sec_req}\n"
         "篇幅：{length_guide}\n"
-        "直接落笔成文，以空行自然分段，使用现代汉语书面语。"
+        "直接从正文第一句写起，以空行自然分段，使用现代汉语书面语。"
     ),
     "mid_user": (
         "{shared}\n\n"
@@ -408,11 +409,11 @@ PROMPTS = {
         "上节《{lead_title}》已交代如下脉络：\n{lead_digest}\n"
         "本节由此顺势向前推进，专注展开新的事件、人物与波折，句式与意象另起新章。\n\n"
         "【约稿说明】\n"
-        "篇目：《{title}》·《{sec_title}》\n"
+        "本节为《{title}》的《{sec_title}》。\n"
         "笔调：{genre_voice}\n"
         "写法：{sec_req}\n"
         "篇幅：{length_guide}\n"
-        "直接落笔成文，以空行自然分段，使用现代汉语书面语。"
+        "直接从正文第一句写起，以空行自然分段，使用现代汉语书面语。"
     ),
     "theme_note": (
         "【本传气韵】{label}的命运主脉系于：{names}。\n\n"
