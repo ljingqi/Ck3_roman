@@ -448,7 +448,7 @@ def _key_events_block(facts, key, section, limit=4, subject=None):
 
     picked = sorted(evs, key=rank)[:limit]
     picked.sort(key=lambda e: e.get("date") or "")
-    return "【本板块大事】\n" + "\n".join(e["text"] for e in picked)
+    return "【关键节点】\n" + "\n".join(e["text"] for e in picked)
 
 
 _LEAD_QUOTE_RE = re.compile(r"[「『“\"]([^」』”\"]{1,40})[」』”\"]")
@@ -502,14 +502,19 @@ def _digest_tail(t, tail):
     return out.strip()
 
 
-def _lead_digest(text, limit=260, tail=180, facts_text=""):
+def _lead_digest(text, limit=140, tail=80, facts_text="", skip_first=False):
     """Lead digest head + ellipsis + tail, so mid-article requests stop re-sending the whole lead
-    and a prefix cut keeps an event's outcome; sanitized, both ends sentence-aligned."""
+    and a prefix cut keeps an event's outcome; sanitized, both ends sentence-aligned.
+    When skip_first=True, drops the opening sentence so mid sections do not copy the lead opener verbatim."""
     t = re.sub(r"[#*_>`~\-]", " ", text or "")
     t = re.sub(r"\s+", " ", t).strip()
     # sanitize before cutting: a quote split by the ellipsis would slip a hallucinated name past the
     # sanitizer, so it would enter the chronicle request.
     t = _sanitize_lead_digest(t, facts_text)
+    if skip_first:
+        sents = [s.strip() for s in _LEAD_SENT_SPLIT_RE.split(t) if s.strip()]
+        if len(sents) >= 2:
+            t = "".join(sents[1:]).strip()
     if len(t) <= limit + tail:
         return t
     head = _digest_head(t, limit)
@@ -835,9 +840,20 @@ def _prune_household_rows(rows, keep, whole_kin=False):
     return out
 
 
+def _clean_redundant_trait_parens(text):
+    """Simplify tautological trait parentheticals such as 老练的旅行者（漫游者）."""
+    s = str(text or "")
+    if not s:
+        return s
+    s = s.replace("老练的旅行者（漫游者）", "老练的漫游者")
+    s = re.sub(r"([\u4e00-\u9fff]{2,6})（\1）", r"\1", s)
+    return s
+
+
 def _profile_lines(facts, cid=None, with_real_parentage=False,
                    with_private_chains=False, scope=None, with_death=True,
-                   with_court=True, household_split=False, household_rows=None):
+                   with_court=True, with_motto=True,
+                   household_split=False, household_rows=None):
     """Profile of the protagonist (cid=None) or of character cid → one prose line per fact class;
     scope = kin register; with_real_parentage/with_private_chains add lineage facts; with_court/with_death suppress court and death data.
     household_split additionally returns the household lines apart: (identity, household, tail)."""
@@ -890,7 +906,7 @@ def _profile_lines(facts, cid=None, with_real_parentage=False,
         bits.append(f"生于{_bp_head}")
     if p.get("court_service"):
         bits.append(p["court_service"])
-    if p.get("motto"):
+    if with_motto and p.get("motto"):
         bits.append(f"家训「{p['motto']}」")
     # rank and blood relation from facts.consort_of_line, else names sharing a house and a generation character read as siblings
     if cid is not None and p.get("consort_rel"):
@@ -916,9 +932,9 @@ def _profile_lines(facts, cid=None, with_real_parentage=False,
     if p.get("language_line"):
         lines.append(p["language_line"])
     if p.get("traits"):
-        lines.append(f"为人：{p['traits']}。")
+        lines.append(f"为人：{_clean_redundant_trait_parens(p['traits'])}。")
     if p.get("trait_history"):
-        lines.append(f"特质履历：{p['trait_history']}。")
+        lines.append(f"特质履历：{_clean_redundant_trait_parens(p['trait_history'])}。")
     # conversion steps: the name line carries only the current faith
     if p.get("faith_history"):
         lines.append(f"信仰履历：{p['faith_history']}。")
@@ -1618,14 +1634,14 @@ def _article_facts(facts, cache, key, section=None):
         # earlier reigns; the lead section keeps the profile.
         _mid_sec = _sec_key(section) not in ("lead", None)
         if not (key == "chaoju" and _mid_sec):
-            # the identity half ships to every board (its bytes stay identical, so the request keeps
-            # its cacheable prefix); the household half only to `_wants_household_block`
+            # the identity half ships to every board (its bytes stay identical within each register);
+            # death/successor stay on main-bio boards, and house motto ships only on intro and benji.lead
             _ident, _home = _protagonist_archive_lines(
                 facts, private=key in private_boards, scope=scope,
-                # the assassin article gets no protagonist death year (death/successor lines)
-                with_death=(key != "assassins"),
-                # the dynasty-chronicle article gets no court details (vassals / council / offices)
-                with_court=(key != "chaoju"), household=True, household_rows=_hh_rows)
+                with_death=(key in _MAIN_BIO_BOARDS),
+                with_court=(key != "chaoju"),
+                with_motto=(key == "benji" and not _mid_sec),
+                household=True, household_rows=_hh_rows)
             _set_block(blocks, "传主小传", "\n".join(_ident))
             if _wants_household_block(key, subject) and _hh_rows:
                 # The household block keeps its slot in the material order, but is filled at the end
@@ -1917,17 +1933,53 @@ def _article_facts(facts, cache, key, section=None):
     elif key == "feuds":
         feuds = facts.get("house_feuds") or []
         if feuds:
+            sk = _sec_key(section)
+            has_any_ev = any(fd.get("events") for fd in feuds)
             parts = []
-            for fd in feuds:
-                parts.append(f"家族：{fd.get('house_label') or fd['house']}，"
-                             f"两族为{fd['level']}")
-                if fd.get("events"):
-                    parts.append("恩怨史：")
+            if sk == "lead" and has_any_ev:
+                for fd in feuds:
+                    parts.append(f"家族：{fd.get('house_label') or fd['house']}，"
+                                 f"两族为{fd['level']}（记有恩怨事件{len(fd.get('events') or [])}起）")
+                _set_block(blocks, "家族恩怨总览", "\n".join(parts))
+            elif sk != "lead" and has_any_ev:
+                for fd in feuds:
+                    if not fd.get("events"):
+                        continue
+                    parts.append(f"家族：{fd.get('house_label') or fd['house']}（{fd['level']}）")
                     parts.extend("  " + e for e in fd["events"])
-            _set_block(blocks, "家族恩怨", "\n\n".join(parts))
+                _set_block(blocks, "家族恩怨始末", "\n".join(parts))
+            else:
+                for fd in feuds:
+                    parts.append(f"家族：{fd.get('house_label') or fd['house']}，"
+                                 f"两族为{fd['level']}")
+                    if fd.get("events"):
+                        parts.append("恩怨史：")
+                        parts.extend("  " + e for e in fd["events"])
+                _set_block(blocks, "家族恩怨", "\n\n".join(parts))
     elif key == "artifacts":
         arts = facts.get("family_artifacts") or []
-        _set_block(blocks, "传家重宝", "\n\n".join(arts))
+        sk = _sec_key(section)
+        _prov_marks = ("流转", "原属", "易主", "夺自", "赠予", "传承", "掠夺", "承袭")
+        has_prov = any(any(m in a for m in _prov_marks) for a in arts)
+        if sk == "lead" and has_prov:
+            lead_arts = []
+            for a in arts:
+                lns = [ln for ln in a.splitlines()
+                       if not ln.strip().startswith(("流转", "历任", "传承"))]
+                lead_arts.append("\n".join(lns) if lns else a)
+            _set_block(blocks, "传家重宝名录", "\n\n".join(lead_arts))
+        elif sk != "lead" and has_prov:
+            mid_arts = []
+            for a in arts:
+                lns = [ln for ln in a.splitlines() if ln.strip()]
+                if not lns:
+                    continue
+                head_ln = lns[0]
+                prov_lns = [ln for ln in lns[1:] if any(m in ln for m in _prov_marks)]
+                mid_arts.append("\n".join([head_ln] + prov_lns) if prov_lns else a)
+            _set_block(blocks, "重宝流转", "\n\n".join(mid_arts))
+        else:
+            _set_block(blocks, "传家重宝", "\n\n".join(arts))
     elif key == "liyi":
         # rite chronicle: lead = rite profile, chronicles = tenets / holy orders / rite history,
         # tail = the church's councils and papal bulls, or the subject's own rite head's rulings
@@ -2122,16 +2174,23 @@ def _jiashi_variant(facts, cache):
     return "none"
 
 
+# Main-biography boards that receive full death/abdication details; specialized/treatise
+# and household boards receive only a concise era marker so they do not repeat the death elegy.
+_MAIN_BIO_BOARDS = frozenset({"benji", "chaoju", "friend", "enemy"})
+
+
 def _protagonist_archive_lines(facts, private=False, scope=None, with_death=True,
-                               with_court=True, household=False, household_rows=None):
+                               with_court=True, with_motto=True,
+                               household=False, household_rows=None):
     """Protagonist profile lines, sent per article, not in the shared prefix. private adds the
-    real-father line and exposure chains; with_death/with_court drop death/successor and court data.
+    real-father line and exposure chains; with_death/with_court/with_motto gate death, court and motto data.
     household returns (identity lines, household lines) instead of one list; see
     `_wants_household_block` and `_profile_lines`. `household_rows` receives the household rows as
     records, which the caller prunes per section."""
     lines = _profile_lines(facts, None, with_real_parentage=private,
                            with_private_chains=private, scope=scope,
                            with_death=with_death, with_court=with_court,
+                           with_motto=with_motto,
                            household_split=household, household_rows=household_rows)
     if household:
         before, home, after = lines
@@ -2140,8 +2199,10 @@ def _protagonist_archive_lines(facts, private=False, scope=None, with_death=True
 
 
 def _shared_facts_block(facts, subject=None, key=None):
-    """Fact prefix shared by every call: byte-identical, first in each user message, for prefix-cache hits.
-    Stable identity ticket only (subject switches 【传主】 to 【主角】 for friend/enemy); key="assassins" omits the protagonist's death line, so the victim roster cannot continue into it."""
+    """Fact prefix shared by calls in the same tier: byte-identical within main-bio boards and within
+    specialized/treatise boards for prefix-cache hits. Main-bio boards (and intro, key=None) carry full
+    death/abdication details; specialized boards carry only a light era marker so they do not repeat
+    the protagonist's death elegy."""
     p = facts["protagonist"]
     name = p.get("name") or "主角"
     house = _house_text(facts)
@@ -2149,19 +2210,23 @@ def _shared_facts_block(facts, subject=None, key=None):
     _date = _fi.date if _fi is not None else llm.fmt_cn_date
     death = facts.get("player_death")
     re_end = facts.get("reign_end")            # abdication / tonsure retirement
-    if re_end and key != "assassins":
-        rz = re_end.get("reason_zh") or "让位"
-        life_note = f"【传位】{rz}——此为终传"
-    elif re_end:
-        life_note = ""
-    elif death and key != "assassins":
-        rz = death.get("reason_zh") or death.get("reason") or "去世"
-        life_note = (f"【卒年】{_date(death.get('date'))}，{rz}"
-                     "——此为终传")
-    elif death:
-        life_note = ""
+    is_main = (key is None) or (key in _MAIN_BIO_BOARDS)
+    if is_main:
+        if re_end:
+            rz = re_end.get("reason_zh") or "让位"
+            life_note = f"【传位】{rz}"
+        elif death:
+            rz = death.get("reason_zh") or death.get("reason") or "去世"
+            life_note = f"【卒年】{_date(death.get('date'))}，{rz}"
+        else:
+            life_note = "【现状】在世"
     else:
-        life_note = "【现状】在世"
+        if re_end or death:
+            raw_d = (re_end or death).get("date") or facts.get("as_of")
+            end_yr = str(raw_d or "").split(".", 1)[0]
+            life_note = f"【断代】止于{llm.fmt_raw_year(end_yr)}" if end_yr else ""
+        else:
+            life_note = "【现状】在世"
     # adventurer stations: camp stages and seats for the landless-adventurer period only
     stations_txt = ""
     stations = facts.get("protagonist_stations") or []
@@ -2260,12 +2325,11 @@ def _lead_prompt_spec(article, facts, cache, cfg):
     title = article["title"]
     style_name = facts.get("bio_style") or "east"
     blocks = _article_facts(facts, cache, key, sec)
-    sys_msg = style.PROMPTS["system_head"].format(
-        rule_block=_rule_block(style_name, key in style.SECRET_BOARDS))
     facts_txt = "\n\n".join(_render_block(k, v.split("\n")) for k, v in blocks.items())
     subject_cid = _article_subject(facts, cache, key)
     signals = PE.extract_signals(
         facts, cache, key, sec, blocks, facts_txt=facts_txt, subject_cid=subject_cid)
+    sys_msg = PE.compose_system_prompt(style_name, key, signals)
     composed = PE.compose_section_brief(key, _sec_key(sec), signals)
     subject_note = _subject_note(article, facts)
     custom_note = ""
@@ -2297,7 +2361,7 @@ def _render_lead_messages(spec, intro):
     """Assemble opening-section messages from a frozen lead spec and the generated intro."""
     intro_block = ""
     if spec["key"] in _LEAD_INTRO_BOARDS and (intro or "").strip():
-        bg = _lead_digest(intro, limit=240, tail=160)
+        bg = _lead_digest(intro, limit=180, tail=100, skip_first=False)
         if bg:
             intro_block = f"【全传背景】\n{bg}\n\n"
     user_msg = style.PROMPTS["lead_user"].format(
@@ -2336,21 +2400,20 @@ def _section_prompt_spec(article, section, facts, cache, cfg):
     title = article["title"]
     style_name = facts.get("bio_style") or "east"
     blocks = _article_facts(facts, cache, key, section)
-    sys_msg = style.PROMPTS["system_head"].format(
-        rule_block=_rule_block(style_name, key in style.SECRET_BOARDS))
     facts_txt = "\n\n".join(_render_block(k, v.split("\n")) for k, v in blocks.items())
     subject_cid = _article_subject(facts, cache, key)
     signals = PE.extract_signals(
         facts, cache, key, section, blocks, facts_txt=facts_txt, subject_cid=subject_cid)
+    sys_msg = PE.compose_system_prompt(style_name, key, signals)
     composed = PE.compose_section_brief(key, _sec_key(section), signals)
     subject_note = _subject_note(article, facts)
-    # dynasty chronicle sections send no 【本板块大事】, which invites invented events; the rows' dates anchor the tail
+    # dynasty chronicle sections send no 【关键节点】, which invites invented events; the rows' dates anchor the tail
     if key == "chaoju" and _sec_key(section) not in ("lead", None):
         events_block = ""
     else:
         events_block = _key_events_block(facts, key, section, subject=subject_cid)
-    # dynasty-split sections need a shorter hand-off, else the model rewrites the whole dynasty summary
-    _dg_limit, _dg_tail = (120, 90) if key == "chaoju" else (260, 180)
+    # tighter handoff prevents mid sections from copying the lead opening or repeating summary paragraphs
+    _dg_limit, _dg_tail = (100, 60) if key in ("chaoju", "secrets") else (140, 80)
     shared = _shared_facts_block(facts, subject=article.get("subject"), key=key)
     return {
         "key": key,
@@ -2386,7 +2449,7 @@ def _render_section_messages(spec, lead_text):
         length_guide=spec.get("length_guide") or style.LENGTH_GUIDES["standard"]["mid"],
         lead_title=spec["lead_title"],
         lead_digest=_lead_digest(lead_text, limit=spec["dg_limit"], tail=spec["dg_tail"],
-                                 facts_text=spec["facts_txt"]))
+                                 facts_text=spec["facts_txt"], skip_first=True))
     return [{"role": "system", "content": spec["sys_msg"]},
             {"role": "user", "content": user_msg}]
 
@@ -3104,7 +3167,9 @@ def _normalize_section(text, sec_title, article_title=""):
             out.append("")  # blank line holds the paragraph spacing
             continue
         if not any(x.strip() for x in out) and re.match(
-                r"^《[^》]+》\s*[·・]\s*《?[^》]+》?$", stripped):
+                r"^《[^》]+》(?:\s*[·・]?\s*《?[^》\n]{0,24}》?)?$", stripped):
+            continue
+        if not any(x.strip() for x in out) and re.match(r"^【[^】]{2,12}】$", stripped):
             continue
         for marker in ("太史公曰", "史家按"):
             if marker in s:

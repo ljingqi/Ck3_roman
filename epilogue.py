@@ -377,18 +377,18 @@ def _chain_line(ch):
 
 
 def shared_block(ch, rep, folder):
-    """The prefix both parts share: the clan, the canon of protagonists and the save in use."""
+    """The prefix both parts share: the clan, the canon of protagonists and the cutoff era."""
     prot = rep.get("protagonist") or {}
     fam = prot.get("house") or rep.get("dynasty_name") or folder
-    return (f"【家史】{fam}｜宗族：{rep.get('dynasty_name') or '—'}｜传主 {len(ch['rows'])} 代\n"
+    return (f"【家史】{fam}｜宗族：{rep.get('dynasty_name') or '—'}｜传主{len(ch['rows'])}代\n"
             f"【历代传主】{_chain_line(ch)}\n"
-            f"【存档】{_cn(rep['as_of'])}（最新存档）｜今生传主：{prot.get('name') or '—'}")
+            f"【断代】止于{_cn(rep['as_of'])}｜末代传主：{prot.get('name') or '—'}")
 
 
 def _first_chapters(ch):
     blocks = []
     for i, r in enumerate(ch["rows"], 1):
-        blocks.append(f"〔第{i}代〕{r['person']}（{_cn(r['reign'] or r['end'])}继位，{_cn(r['end'])}止）"
+        blocks.append(f"第{i}代·{r['person']}，{_cn(r['reign'] or r['end'])}继位，{_cn(r['end'])}止，"
                       f"《{r['first_title']}》\n{r['first']}")
     return "\n\n".join(blocks)
 
@@ -402,7 +402,8 @@ def part1_messages(ch, rep, folder, rule_block):
         n=len(ch["rows"]),
         chain=_chain_line(ch),
         chapters=_first_chapters(ch),
-        brief=PE.compose_epilogue_part1_brief(ch, rep))
+        brief=PE.compose_epilogue_part1_brief(ch, rep),
+        length_guide=PE.compose_epilogue_part1_length(ch))
     return [{"role": "system", "content": sys_msg}, {"role": "user", "content": user}]
 
 
@@ -435,7 +436,7 @@ def part2_messages(ch, rep, folder, rule_block, roster_override=None,
                              for g in house_groups(rep)) or (rep.get("dynasty_name") or "同宗")
     is_empty = not bool(table)
     if is_empty:
-        table = "（本次存档中，同宗在世者皆无领地与头衔）"
+        table = "同宗在世诸人此时皆暂卸封土、散居四方。"
         n = 0
     lo = max(160, 35 * n)
     hi = max(280, 60 * n)
