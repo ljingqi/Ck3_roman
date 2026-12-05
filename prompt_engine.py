@@ -129,7 +129,7 @@ def density_tier(facts_txt, blocks=None, is_lead=False):
 def genre_for_board(key, signals=None):
     """Map an article key and its signals to one of the five genre voices."""
     sig = signals or {}
-    if key == "secrets":
+    if key in ("secrets", "assassins"):
         return "secret_history"
     if key in ("chaoju", "qunying"):
         return "annals"
@@ -140,6 +140,141 @@ def genre_for_board(key, signals=None):
     if key in ("lvzhi", "shanglu", "shihuo", "artifacts", "liyi"):
         return "treatise"
     return "chronicle_person"
+
+
+_NARRATIVE_BOARDS = frozenset({
+    "benji", "friend", "enemy", "jiashi", "qizu", "feuds", "assassins", "secrets",
+})
+_TEXTURE_LEAD_BOARDS = frozenset({"benji", "jiashi", "shihuo", "shanglu", "youxia"})
+_MED_REGION_CUES = (
+    "马格里布", "北非", "阿尔及尔", "塔赫尔特", "卡利亚里", "突尼斯", "的黎波里",
+    "埃及", "亚历山大", "意大利", "威尼斯", "热那亚", "比萨", "阿马尔菲", "西西里",
+    "撒丁", "希腊", "地中海", "伊斯兰", "艾巴德", "逊尼", "什叶", "阿拉伯", "柏柏尔",
+    "安达卢斯", "科尔多瓦", "叙利亚", "黎凡特",
+)
+_YEAR_RE = re.compile(r"(\d{3,4})\s*年")
+
+
+def register_for_board(key, signals=None):
+    """Map an article key to one of two system registers ('narrative' or 'treatise_annals')."""
+    sig = signals or {}
+    if key == "youxia":
+        return "treatise_annals" if sig.get("is_merchant_company") else "narrative"
+    if key in _NARRATIVE_BOARDS:
+        return "narrative"
+    return "treatise_annals"
+
+
+def compose_system_prompt(bio_style, key, signals=None):
+    """Compose the register-aware system prompt (only two stable prefixes per biography)."""
+    reg = register_for_board(key, signals)
+    return style.PROMPTS["system_head"].format(
+        rule_block=style.rule_block(bio_style, register=reg))
+
+
+def world_texture_hint(facts, key, sec_key):
+    """Return a single physical/spatial texture sentence for 5 opening boards, else ''."""
+    if sec_key != "lead" or key not in _TEXTURE_LEAD_BOARDS:
+        return ""
+    gov = gov_archetype(facts)
+    if gov == "republic":
+        p = (facts or {}).get("protagonist") or {}
+        realm = (facts or {}).get("realm") or {}
+        probe = " ".join(str(x or "") for x in (
+            p.get("culture"), p.get("faith"), p.get("birth_place"),
+            p.get("capital"), realm.get("name"), realm.get("capital"),
+            (facts or {}).get("food_goods", {}).get("总览") if isinstance((facts or {}).get("food_goods"), dict) else "",
+        ))
+        tkey = "republic_med" if _any_in(probe, *_MED_REGION_CUES) else "republic_default"
+    else:
+        tkey = gov
+    return style.WORLD_TEXTURES.get(tkey) or ""
+
+
+def extract_character_tensions(facts, blocks, key, sec_key, signals=None):
+    """Deterministically extract up to 2 high-contrast human tension cues from existing facts."""
+    facts = facts or {}
+    blocks = blocks or {}
+    sig = signals or {}
+    p = facts.get("protagonist") or {}
+    all_text = "\n".join(v for v in blocks.values() if v)
+    traits_txt = " ".join(str(x or "") for x in (
+        p.get("traits"), p.get("trait_history"), p.get("name"), p.get("nickname"),
+    ))
+    killed_txt = " ".join(
+        str(k.get("text") or k.get("line") or k.get("relation") or k.get("reason") or "")
+        for k in (facts.get("killed") or []) if isinstance(k, dict)
+    )
+    sec_obj = facts.get("secrets") or {}
+    sec_held = " ".join(str(x) for x in (sec_obj.get("held") or [])) if isinstance(sec_obj, dict) else ""
+
+    picked = []
+
+    def add(tkey):
+        phrase = style.TENSION_PHRASES.get(tkey)
+        if phrase and phrase not in picked:
+            picked.append(phrase)
+
+    # 1. Reputation vs secret deeds
+    if key in ("benji", "secrets", "assassins"):
+        has_virtue = _any_in(traits_txt, "公正", "诚实", "虔诚", "谦卑", "忠贞", "义人", "仁慈")
+        has_dark = _any_in(traits_txt + " " + sec_held + " " + all_text,
+                           "通奸", "谋杀", "私生", "烧死", "折磨", "残暴", "酷刑", "处决", "强暴")
+        if has_virtue and has_dark:
+            add("reputation_vs_deed")
+
+    # 2. Physical frailty vs restless vigor
+    if key in ("benji", "youxia"):
+        has_frail = _any_in(traits_txt + " " + all_text,
+                            "骨质脆弱", "病弱", "残疾", "体弱", "瞎", "独臂", "独腿", "年迈", "痛风")
+        has_vigor = _any_in(traits_txt + " " + all_text,
+                            "猎人", "战士", "劫掠者", "亲征", "漫游者", "旅行者", "骑士", "远行")
+        if has_frail and has_vigor:
+            add("frailty_vs_vigor")
+
+    # 3. Slain in-laws under the same roof (highest-drama household tension)
+    if key == "jiashi":
+        has_slain_inlaw = (
+            _any_in(all_text, "岳父", "岳母", "妻兄", "妻弟", "亲家")
+            and _any_in(all_text + " " + killed_txt, "烧死", "处决", "谋杀", "斩首", "被杀")
+        ) or (
+            _any_in(killed_txt, "岳父", "岳母", "妻兄", "妻弟", "亲家", "妻族")
+            and sig.get("n_mates", 0) >= 1
+        )
+        if has_slain_inlaw:
+            add("slain_inlaws_under_roof")
+
+    # 4. Language barrier in intimate relationships
+    if key in ("jiashi", "friend", "enemy") and "无共通语" in all_text:
+        add("lang_barrier_intimacy")
+
+    # 5. Repeated feud-and-reconcile cycle
+    if key in ("jiashi", "enemy", "feuds"):
+        feud_hits = sum(all_text.count(w) for w in ("结仇", "结怨", "反目"))
+        rec_hits = sum(all_text.count(w) for w in ("化解仇怨", "重归于好", "和好"))
+        if feud_hits >= 1 and rec_hits >= 1:
+            add("feud_reconcile_cycle")
+
+    # 6. Large household spotlighting (replaces trait-resume roll call)
+    if key == "jiashi":
+        n_kids = sig.get("n_kids", 0)
+        n_mates = sig.get("n_mates", 0)
+        if n_kids >= 5 or n_mates >= 3 or (n_kids + n_mates) >= 6:
+            add("large_household_spotlight")
+
+    # 7. Young or elderly accession on benji.lead
+    if key == "benji" and sec_key == "lead":
+        bm = _YEAR_RE.search(str(p.get("birth") or ""))
+        succ_lines = " ".join(str(x) for x in (p.get("succession") or []))
+        sm = _YEAR_RE.search(succ_lines)
+        if bm and sm:
+            age = int(sm.group(1)) - int(bm.group(1))
+            if 0 <= age <= 15:
+                add("young_accession")
+            elif age >= 55:
+                add("elderly_accession")
+
+    return picked[:2]
 
 
 def _slice_modules(facts, key, sec_key, exclude_murder=True):
@@ -468,6 +603,8 @@ def extract_signals(facts, cache, key, section, blocks, facts_txt="", subject_ci
             "has_exile": "流放逐出" in mods,
         })
 
+    sig["tensions"] = extract_character_tensions(facts, blocks, key, sec_key, signals=sig)
+    sig["world_texture"] = world_texture_hint(facts, key, sec_key)
     return sig
 
 
@@ -479,17 +616,11 @@ def _ending_clause(sig):
     """Natural closing-fate cue for final biographies."""
     sc = sig.get("scope")
     if sc == "decade":
-        return "以行进中的十年视角收束，留出前路未竟的气象。"
+        return style.ENDING_CLAUSES["decade"]
     if sc == "final_reign_end":
-        return "收束于卸任退隐的转折与余波。"
+        return style.ENDING_CLAUSES["final_reign_end"]
     tone = sig.get("ending")
-    mapping = {
-        "mob": "收束于乱众围杀的骤变，写出秩序崩塌前的冷峻余韵。",
-        "murdered": "收束于暗害遇弑的结局，让前文埋下的疑窦与裂痕自然合拢。",
-        "battle": "收束于沙场陨落的终局，写出兵锋之下的宿命感。",
-        "executed": "收束于身陷刑戮的结局，笔致冷峻克制。",
-    }
-    return mapping.get(tone, "收束于传主一生落幕之时，平实见出兴衰。")
+    return style.ENDING_CLAUSES.get(tone, style.ENDING_CLAUSES["natural"])
 
 
 def _compose_benji(sec_key, sig):
@@ -587,7 +718,7 @@ def _compose_friend(sec_key, sig):
         threads.append("交游中的疏离与聚散")
     else:
         threads.append("与主角交游中的扶危与聚散")
-    tail = "直至传主离世，写出故人凋零的余韵。" if sig.get("is_dead") else "写出两人交情至今的格局。"
+    tail = "直至传主离世，写出故人凋零后的冷清。" if sig.get("is_dead") else "写出两人交情至今的格局。"
     return f"以传主本人为叙事中心，顺势写出其{_join_cn(threads, '、')}，{tail}"
 
 
@@ -830,7 +961,7 @@ def _compose_youxia(sec_key, sig):
     else:
         out = "依行纪次序叙写一路辗转所至之地、驻营情状以及与沿途势力的交集与碰撞。"
     if sig.get("has_settled"):
-        out += "写出由流亡漂泊最终落脚开基的命运拐点。"
+        out += "写出由流亡漂泊最终落脚开基的转折。"
     return out
 
 
@@ -898,7 +1029,7 @@ def _compose_artifacts(sec_key, sig):
             return "聚焦传主所藏这件重宝的名目、形制、稀有度与分量，借器物映照主人身份与门第底蕴。"
         return "总览传主家藏诸宝的名目、形制与珍贵程度，择重勾勒其气象，借器物见家族气度。"
     if sig.get("has_lineage"):
-        return "叙写各件宝物的打造、易主与流转始末，在器物几经转手之间见出人事沧桑与世局变迁。"
+        return "叙写各件宝物的打造、易主与流转始末，在器物几经转手之间见出人事冷暖与世局变迁。"
     return "细叙各件宝物的来历、归属与陪伴传主的岁月，借物写人，见出器物背后的生活印记。"
 
 
@@ -933,7 +1064,7 @@ def _compose_secrets(sec_key, sig):
         bits.append("隐事暴露或发酵的关键年份")
     if not bits:
         bits.append("门中隐秘与暗中往来")
-    return f"逐件写清{_join_cn(bits, '、')}，交代年份与知情者身份，以冷峭克制的秘史笔法写出暗流涌动。"
+    return f"逐件写清{_join_cn(bits, '、')}，交代年份与知情者身份，以低沉克制的笔法冷冷并置明暗反差。"
 
 
 def _compose_liyi(sec_key, sig):
@@ -1072,12 +1203,22 @@ def compose_section_brief(key, sec_key, signals):
     if not brief:
         src = style.SECTION_REQ.get(key) or {}
         brief = src.get(sec_key) or src.get("mid" if sec_key != "lead" else "lead") or "依传记笔法从容叙写。"
+    extra = []
+    for t in (sig.get("tensions") or ()):
+        if t and t not in brief:
+            extra.append(t)
+    tex = sig.get("world_texture") or ""
+    if tex and tex not in brief:
+        extra.append(tex)
+    if extra:
+        brief = brief.rstrip() + "".join(extra)
     return {
         "genre": genre,
         "genre_voice": genre_voice,
         "brief": brief,
         "tier": sig.get("tier") or "standard",
         "length_guide": sig.get("length_guide") or style.LENGTH_GUIDES["standard"]["lead" if sec_key == "lead" else "mid"],
+        "register": register_for_board(key, sig),
     }
 
 
@@ -1129,59 +1270,53 @@ def compose_intro_brief(facts, articles=None):
     ending = ending_tone(facts)
     n_art = len(articles or [])
     if mode == "decade":
-        arc = f"以行进中的十年视角，概括传主在这一阶段于{gw['stage']}上的气象、抉择与变局，留出前路未竟的悬念"
+        arc = f"以行进中的十年视角，概括传主在这一阶段于{gw['stage']}上的处境、抉择与变局，留出前路未竟的悬念"
     elif mode == "final_reign_end":
-        arc = f"俯瞰传主执掌{gw['stage']}以来的起落与退隐转折，写明其家族与身份，交代退位后的余波"
+        arc = f"勾勒传主执掌{gw['stage']}以来的起落与交权退场，写明其家族与身份，交代退位后的余波"
     else:
         end_hint = {
-            "mob": "以暴民骤变作结",
+            "mob": "以乱众围杀的骤变作结",
             "murdered": "以暗害遇弑作结",
             "battle": "以沙场陨落作结",
             "executed": "以刑戮终局作结",
         }.get(ending, "以一生落幕作结")
-        arc = f"俯瞰传主一生在{gw['stage']}上的起落与命运主脉，点明其家族与身份，{end_hint}"
+        arc = f"勾勒传主一生在{gw['stage']}上的起落与主线，点明其家族与身份，{end_hint}"
     lead_out = f"顺势带出后文{n_art}篇的阅读脉络" if n_art else "顺势带出后文诸篇"
-    closing = (
-        "末段以两三句克制而有分量的评断收束，让读者自行体味其中兴衰。"
-        if mode != "decade"
-        else "末段以两三句凝练评断收束这十年的气象。"
-    )
-    return f"{arc}，{lead_out}；{closing}"
+    closing = style.INTRO_CLOSINGS["decade" if mode == "decade" else "final"]
+    return f"{arc}，{lead_out}。{closing}"
 
 
 def compose_epilogue_part1_brief(ch, rep):
     """Compose the dynamic editorial brief for campaign epilogue part 1 (历代总述)."""
     n = len((ch or {}).get("rows") or [])
     if n <= 1:
-        return "综述这一代传主的起家、据地与终局，写清一族初兴的气象与余韵。"
-    return (
-        f"按世代先后综述这{n}代传主的起家、据地、转折与终局，"
-        "着重写出代与代之间的承继、反差与家运兴衰，末段沉着收束全族封档时的气象。"
-    )
+        return style.EPILOGUE_PART1["brief_single"]
+    if n == 2:
+        return style.EPILOGUE_PART1["brief_two"]
+    return style.EPILOGUE_PART1["brief_multi"].format(n=n)
+
+
+def compose_epilogue_part1_length(ch):
+    """Return elastic length guidance for epilogue part 1 based on generation count."""
+    n = len((ch or {}).get("rows") or [])
+    if n <= 2:
+        return style.EPILOGUE_PART1["len_short"]
+    if n <= 5:
+        return style.EPILOGUE_PART1["len_mid"]
+    return style.EPILOGUE_PART1["len_long"]
 
 
 def compose_epilogue_part2_parts(part_no, part_total, n_rulers, n_houses, is_empty=False):
     """Compose (opening, scope_note, closing) cues for one epilogue part-2 chunk."""
+    ep2 = style.EPILOGUE_PART2
     if is_empty:
-        return (
-            "本段总述全族封档之时同宗在世诸人虽无封地实爵、犹存血脉延续的景况，",
-            "以克制平实的笔致收束全篇。",
-            "",
-        )
-    opening = (
-        "本段为第二部分起笔，首句先总起当世同宗分据四方的格局，再转入名册诸人。"
-        if part_no <= 1
-        else "承接前段文脉，直接落笔写本段诸房与第一位统治者。"
-    )
+        return (ep2["empty_open"], ep2["empty_scope"], "")
+    opening = ep2["first_open"] if part_no <= 1 else ep2["cont_open"]
     if n_houses <= 1 and n_rulers >= 3:
-        scope_note = "本段聚焦同一房支，按爵位与气象错落铺展，勾勒房内长幼与人物群像。"
+        scope_note = ep2["single_house"]
     elif n_houses >= 2:
-        scope_note = "本段涵盖多支房系，依房支顺势转场，写出各支分据之势与人物差异。"
+        scope_note = ep2["multi_house"]
     else:
-        scope_note = "将名册所列人物逐一勾勒清楚，写足眉目与为人。"
-    closing = (
-        "末段以数语收束诸房当日分处的地域格局与全族余韵。"
-        if part_no >= part_total
-        else "本段写至名册末位人物自然收住，留待后段续写。"
-    )
+        scope_note = ep2["few_rulers"]
+    closing = ep2["last_close"] if part_no >= part_total else ep2["mid_close"]
     return opening, scope_note, closing
