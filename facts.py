@@ -372,6 +372,12 @@ KIN_WORDS = {
     "wife":              ("relation_wife", "妻子"),
     "husband":           ("relation_husband", "丈夫"),
     "spouse":            ("", "配偶"),
+    "primary_wife":      ("", "正妻"),
+    "primary_husband":   ("", "正夫"),
+    "secondary_wife":    ("", "次妻"),
+    "secondary_husband": ("", "次夫"),
+    "concubine":         ("", "妾"),
+    "male_concubine":    ("", "男宠"),
     "father_in_law":     ("", "岳父"),
     "son_in_law":        ("son_in_law", "女婿"),
     "daughter_in_law":   ("daughter_in_law", "儿媳"),
@@ -765,15 +771,51 @@ def _bare_anchor_word(word):
     return word
 
 
-# Non-blood keys (affinal, step, spouse); negating this set yields the blood tier, which wins for a
-# person related both by blood and by marriage.
+# Non-blood keys (affinal, step, spouse, concubine, former); negating this set yields the blood
+# tier, which wins for a person related both by blood and by marriage.
 _KIN_NONBLOOD_KEYS = frozenset({
-    "wife", "husband", "spouse", "step_son", "step_daughter",
+    "wife", "husband", "spouse",
+    "primary_wife", "primary_husband", "secondary_wife", "secondary_husband",
+    "concubine", "male_concubine",
+    "step_son", "step_daughter", "step_father", "step_mother",
+    "step_brother", "step_sister",
+    "step_brother_older", "step_brother_younger",
+    "step_sister_older", "step_sister_younger",
+    "concubine_mother",
     "father_in_law", "mother_in_law", "son_in_law", "daughter_in_law",
     "husband_father", "husband_mother",
     "brother_in_law", "sister_in_law",
     "sister_in_law_older", "sister_in_law_younger",
     "brother_in_law_older", "brother_in_law_younger",
+    "wife_brother_older", "wife_brother_younger",
+    "wife_sister_older", "wife_sister_younger",
+    "husband_brother_older", "husband_brother_younger",
+    "husband_sister_older", "husband_sister_younger",
+    "co_brother_in_law", "co_sister_in_law",
+    "uncle_wife_pat_older", "uncle_wife_pat_younger",
+    "aunt_husband_pat", "uncle_wife_mat", "aunt_husband_mat",
+    "nephew_wife_brother", "niece_husband_brother",
+    "nephew_wife_sister", "niece_husband_sister",
+    "nephew_in_law", "niece_in_law",
+    "grandson_wife_son", "granddaughter_husband_son",
+    "grandson_wife_daughter", "granddaughter_husband_daughter",
+    "grandchild_spouse_wife", "grandchild_spouse_husband",
+    "child_spouse_father", "child_spouse_mother",
+    "cousin_wife_pat_older", "cousin_wife_pat_younger",
+    "cousin_wife_mat_older", "cousin_wife_mat_younger",
+    "cousin_husband_pat_older", "cousin_husband_pat_younger",
+    "cousin_husband_mat_older", "cousin_husband_mat_younger",
+    "cousin_spouse_male", "cousin_spouse_female",
+    "wife_brother_child_male", "wife_brother_child_female",
+    "former_wife", "former_husband", "former_concubine", "former_consort",
+    "departed_wife", "departed_husband",
+    "former_sister_in_law_older", "former_sister_in_law_younger",
+    "former_brother_in_law_older", "former_brother_in_law_younger",
+    "former_daughter_in_law", "former_son_in_law",
+    "former_step_father", "former_step_mother", "former_concubine_mother",
+    "former_father_in_law", "former_mother_in_law",
+    "former_husband_father", "former_husband_mother",
+    "former_co_brother_in_law", "former_co_sister_in_law",
 })
 
 
@@ -784,7 +826,8 @@ def kin_key_is_blood(key):
 
 # Keys cleared when masking spouse edges.
 _KIN_SPOUSE_KEYS = ("primary_spouse", "spouse", "concubine",
-                    "former_spouses", "former_concubines")
+                    "former_spouses", "former_concubines",
+                    "concubinist", "former_concubinists")
 
 
 def mask_spouse_edges(chars, ids):
@@ -816,6 +859,9 @@ KIN_SHORT = {
     "sister_older": "姊", "sister_younger": "妹",
     "brother": "兄弟", "sister": "姊妹",
     "wife": "妻", "husband": "夫", "spouse": "配偶",
+    "primary_wife": "正妻", "primary_husband": "正夫",
+    "secondary_wife": "次妻", "secondary_husband": "次夫",
+    "concubine": "妾", "male_concubine": "男宠",
     "father_in_law": "岳父", "son_in_law": "女婿", "daughter_in_law": "儿媳",
     "brother_in_law": "姻亲兄弟", "sister_in_law": "姻亲姊妹",
     "step_son": "继子", "step_daughter": "继女",
@@ -898,44 +944,190 @@ def _older_rec(ra, rb, a=None, b=None):
     return a < b
 
 
-def spouses_now_family(fam, chars=None, spouse_back=None):
-    """Current spouse ids of one family record: primary_spouse ∪ spouse ∪ concubine.
+def split_marital_slots(fam, cid=None, spouse_back=None, chars=None):
+    """Single source of truth for a character's three-tier marital slots (v165):
+    returns `(primary, secondary, concubines, former_spouses, former_concubines)`.
 
-    Former spouses do not count; the caller merges reverse edges in through `spouse_back`."""
-    out = set()
-    for k in ("primary_spouse", "spouse", "concubine"):
-        for x in (fam.get(k) or []):
-            if isinstance(x, int):
-                out.add(x)
-    return out
+    CK3's raw `family_data` keeps `primary_spouse` inside `spouse`, and also leaves divorced or
+    predeceased spouses inside `spouse` after moving them to `former_spouses` (100% of 1,591
+    `spouse`-without-`primary_spouse` records in 斯密 satisfy `spouse ⊆ former_spouses`).
+    Separating the tiers here ensures:
+      - `primary`: active primary spouse(s) (`primary_spouse`; strips stale entries already in
+        `former_spouses` on living characters or contradicted by a living ex who remarried; if
+        empty and `spouse - former_spouses` is non-empty, promotes the first active spouse so
+        synthetic tests without `primary_spouse` keep working);
+      - `secondary`: `spouse - primary - former_spouses` (plus formal reverse edges when `primary`
+        already holds someone else, never pulling `former_spouses` or `concubine` back in);
+      - `concubines`: directed `concubine - formal - former_concubines` (never mixed with formal
+        spouses, never reversed);
+      - `former_spouses`: `former_spouses - formal`;
+      - `former_concubines`: `former_concubines - formal - concubines`.
+    """
+    fam = fam if isinstance(fam, dict) else {}
+    try:
+        self_id = int(cid) if cid is not None else None
+    except (TypeError, ValueError):
+        self_id = None
+
+    def _ints(key):
+        out, seen = [], set()
+        for x in (fam.get(key) or []):
+            if isinstance(x, int) and x != self_id and x not in seen:
+                seen.add(x)
+                out.append(x)
+        return out
+
+    raw_ps = _ints("primary_spouse")
+    raw_sp = _ints("spouse")
+    raw_fsp = _ints("former_spouses")
+    raw_cc = _ints("concubine")
+    raw_fcc = _ints("former_concubines")
+
+    fsp_set = set(raw_fsp)
+    cc_raw_set = set(raw_cc)
+
+    # Living-character stale-spouse guard (v165):
+    # 1) Older caches never cleared `primary_spouse` when a living character divorced, leaving the
+    #    ex in both `primary_spouse` and `former_spouses`.
+    # 2) When two LIVING characters divorced and the ex remarried, the ex's record already moved
+    #    `self_id` into `former_spouses` (and cleared `primary_spouse`), while `self_id`'s record
+    #    may still hold the stale pre-divorce `primary_spouse`/`spouse`.
+    self_alive = False
+    if chars is not None and self_id is not None:
+        _srec = chars.get(str(self_id))
+        if isinstance(_srec, dict) and not _srec.get("death"):
+            self_alive = True
+
+    def _ended_on_other_living(other_id):
+        if not self_alive or chars is None or self_id is None:
+            return False
+        orec = chars.get(str(other_id))
+        if not isinstance(orec, dict) or orec.get("death"):
+            return False
+        ofam = orec.get("family") or {}
+        ops = ofam.get("primary_spouse") or []
+        osp = ofam.get("spouse") or []
+        # If the living other explicitly holds self_id as a concubine (not a formal spouse),
+        # self_id's stale primary_spouse pointing to other_id is not an active formal marriage.
+        if self_id in (ofam.get("concubine") or []) and self_id not in ops and self_id not in osp:
+            return True
+        ofsp = ofam.get("former_spouses") or []
+        if self_id not in ofsp:
+            return False
+        # If other moved self_id to former_spouses and either has a different primary_spouse or
+        # no primary_spouse (or demoted self_id to concubine), the formal marriage has ended.
+        if self_id not in ops:
+            return True
+        if self_id in (ofam.get("concubine") or []):
+            return True
+        return False
+
+    if self_alive:
+        for x in list(raw_ps) + list(raw_sp):
+            if _ended_on_other_living(x):
+                fsp_set.add(x)
+                if x not in raw_fsp:
+                    raw_fsp.append(x)
+
+    if self_alive:
+        primary = [x for x in raw_ps if x not in fsp_set]
+    elif len(raw_ps) > 1:
+        active_ps = [x for x in raw_ps if x not in fsp_set]
+        primary = active_ps if active_ps else raw_ps[:1]
+    else:
+        primary = list(raw_ps)
+    ps_set = set(primary)
+    active_sp = [x for x in raw_sp if x not in ps_set and x not in fsp_set]
+    if not primary and active_sp:
+        primary = [active_sp[0]]
+        ps_set = set(primary)
+        secondary = active_sp[1:]
+    else:
+        secondary = active_sp
+
+    # Optional reverse edges from a formal-spouse-only index (never concubines, never former)
+    if spouse_back and self_id is not None:
+        sec_set = set(secondary)
+        for y in (spouse_back.get(self_id) or ()):
+            if not isinstance(y, int) or y == self_id:
+                continue
+            if y in ps_set or y in sec_set or y in fsp_set or y in cc_raw_set:
+                continue
+            if _ended_on_other_living(y):
+                continue
+            if not primary:
+                primary.append(y)
+                ps_set.add(y)
+            else:
+                secondary.append(y)
+                sec_set.add(y)
+
+    formal_set = ps_set | set(secondary)
+    fcc_set = set(raw_fcc)
+    concubines = [x for x in raw_cc if x not in formal_set and x not in fcc_set]
+    cc_set = set(concubines)
+    former_spouses = [x for x in raw_fsp if x not in formal_set]
+    former_concubines = [x for x in raw_fcc if x not in formal_set and x not in cc_set]
+    return primary, secondary, concubines, former_spouses, former_concubines
 
 
-def marriage_slot_of(fam, other):
-    """Which marriage slot of one family record lists `other`: 'spouse', 'concubine' or ''.
+def spouses_now_family(fam, chars=None, spouse_back=None, cid=None):
+    """Current FORMAL spouse ids of one family record: primary_spouse ∪ secondary_spouse (v165).
 
-    The kind matters to the caller because the first word of a composed chain is 妻子/丈夫 for a
-    formal marriage and 妾/男宠 for a concubine, and either side's record may be the one that
-    states it (`_married` unions the same two directions). Former spouses never count."""
+    Excludes concubines and former spouses; reverse formal edges can be merged via `spouse_back`."""
+    primary, secondary, _cc, _fsp, _fcc = split_marital_slots(
+        fam, cid=cid, spouse_back=spouse_back, chars=chars)
+    return set(primary) | set(secondary)
+
+
+def marriage_slot_of(fam, other, cid=None, spouse_back=None, chars=None):
+    """Which current marital slot of one family record lists `other` (v165):
+    'primary_spouse', 'secondary_spouse', 'concubine', 'concubinist', or ''.
+
+    Strictly separates primary spouse, secondary spouse, and directed concubine, and strips
+    `former_spouses` / `former_concubines` that CK3 leaves inside `spouse` / `concubine`."""
     if other is None or not isinstance(fam, dict):
         return ""
-    for k in ("primary_spouse", "spouse"):
-        if other in (fam.get(k) or []):
-            return "spouse"
-    if other in (fam.get("concubine") or []):
+    try:
+        other = int(other)
+    except (TypeError, ValueError):
+        return ""
+    primary, secondary, concubines, _fsp, _fcc = split_marital_slots(
+        fam, cid=cid, spouse_back=spouse_back, chars=chars)
+    if other in primary:
+        return "primary_spouse"
+    if other in secondary:
+        return "secondary_spouse"
+    if other in concubines:
         return "concubine"
+    for x in (fam.get("concubinist") or []):
+        if isinstance(x, int) and x == other:
+            return "concubinist"
     return ""
 
 
-def _married(fam_a, a_id, b_id, chars):
-    """Whether a and b are currently married, checked in both directions; former spouses do not count."""
-    for k in ("primary_spouse", "spouse", "concubine"):
-        if b_id in (fam_a.get(k) or []):
-            return True
+def _formal_married(fam_a, a_id, b_id, chars, spouse_back=None):
+    """Whether a and b are currently in a FORMAL marriage (primary or secondary spouse, never
+    concubine and never former spouse), checked in both directions."""
+    if a_id == b_id:
+        return False
+    pa, sa, ca, fspa, _fcca = split_marital_slots(
+        fam_a, cid=a_id, spouse_back=spouse_back, chars=chars)
+    if b_id in pa or b_id in sa:
+        return True
+    if b_id in fspa or b_id in ca:
+        return False
     fb = ((chars or {}).get(str(b_id)) or {}).get("family") or {}
-    for k in ("primary_spouse", "spouse", "concubine"):
-        if a_id in (fb.get(k) or []):
-            return True
+    pb, sb, cb, fspb, _fccb = split_marital_slots(
+        fb, cid=b_id, spouse_back=spouse_back, chars=chars)
+    if a_id in pb or a_id in sb:
+        return True
     return False
+
+
+def _married(fam_a, a_id, b_id, chars):
+    """Compatibility alias for `_formal_married` (v165: formal marriages only, concubines excluded)."""
+    return _formal_married(fam_a, a_id, b_id, chars)
 
 
 def kin_rev_index(chars):
@@ -1509,11 +1701,8 @@ def kin_key(cache, subject, cid, chars=None, spouse_back=None, rev=None, anc_mem
         return set(_ids(_fam(x), "child")) | set(rev_kid.get(int(x)) or [])
 
     def _sp(x):
-        """x's current spouses, including reverse edges."""
-        out = spouses_now_family(_fam(x))
-        if spouse_back:
-            out |= set(spouse_back.get(int(x)) or [])
-        return out
+        """x's current FORMAL spouses (primary ∪ secondary, excluding concubines & former spouses)."""
+        return spouses_now_family(_fam(x), chars=chars, spouse_back=spouse_back, cid=int(x))
 
     def _female(x):
         return _female_rec(chars.get(str(x)) or {})
@@ -1579,12 +1768,31 @@ def kin_key(cache, subject, cid, chars=None, spouse_back=None, rev=None, anc_mem
         base = ("sister" if c_female else "brother") + ("_older" if older else "_younger")
         shared = _shared_parent_for_rank(chars, s, c, cache.get("matrilineal_pairs") or {})
         return _ranked_sib_key(chars, rev, shared, c, c_female, base)
-    sp_s = _sp(s)
-    # 4) spouse (unknown sex -> 配偶); checked both ways, former spouses excluded
-    if _married(fs, s, c, chars):
-        if c_female is None:
+    ps_s, sec_s, conc_s, fsp_s, _fcc_s = split_marital_slots(
+        fs, cid=s, spouse_back=spouse_back, chars=chars)
+    sp_s = set(ps_s) | set(sec_s)
+    # 4) current marriage / concubinage (three tiers: primary / secondary / directed concubine; v165).
+    #    Reverse concubinage (concubine -> concubinist) yields no kin term (user Q3=A).
+    _pair_fem = c_female if c_female is not None else ((not s_female) if s_female is not None else None)
+    if c in ps_s:
+        if _pair_fem is None:
             return "spouse"
-        return "wife" if c_female else "husband"
+        if sec_s:
+            return "primary_wife" if _pair_fem else "primary_husband"
+        return "wife" if _pair_fem else "husband"
+    if c in sec_s:
+        if _pair_fem is None:
+            return "spouse"
+        return "secondary_wife" if _pair_fem else "secondary_husband"
+    if c not in fsp_s and _formal_married(fs, s, c, chars, spouse_back=spouse_back):
+        if _pair_fem is None:
+            return "spouse"
+        return ("secondary_wife" if _pair_fem else "secondary_husband") if ps_s \
+            else ("wife" if _pair_fem else "husband")
+    if c in conc_s:
+        if _pair_fem is None:
+            return "concubine"
+        return "concubine" if _pair_fem else "male_concubine"
     # 5) grandchildren (the middle person's sex picks 孙/外孙)
     for k in sorted(_kids(s)):
         if c in _kids(k):
@@ -1785,29 +1993,15 @@ def kin_key(cache, subject, cid, chars=None, spouse_back=None, rev=None, anc_mem
         if sf_sex:
             return "father_in_law" if father_side else "mother_in_law"
         return "husband_father" if father_side else "husband_mother"
-    # 10) Children-in-law (a child's spouse)
+    # 10) Children-in-law (a child's formal spouse; concubines excluded, v165)
     for k in sorted(_kids(s)):
-        if _married(_fam(k), k, c, chars):
+        if _formal_married(_fam(k), k, c, chars, spouse_back=spouse_back):
             return "daughter_in_law" if c_female else "son_in_law"
     # 11) Siblings' spouses (嫂/弟媳/姐夫/妹夫, by sibling sex and seniority) and the spouse's
-    #     siblings (affinal). Affinal terms arise only from a primary marriage, so a concubine's
-    #     brother is not a brother-in-law; the test is primary_spouse on both sides.
-    def _primary_spouse(a, b):
-        if b in _ids(_fam(a), "primary_spouse"):
-            return True
-        return a in _ids(_fam(b), "primary_spouse")
-
-    def _primary_spouses(x):
-        """x's primary spouses (reverse edges count only when the other side lists x there)."""
-        out = set(_ids(_fam(x), "primary_spouse"))
-        if spouse_back:
-            for y in (spouse_back.get(int(x)) or []):
-                if int(x) in _ids(_fam(y), "primary_spouse"):
-                    out.add(int(y))
-        return out
-
+    #     siblings (affinal). Formal marriages (primary + secondary) produce affinal terms;
+    #     concubines never do (v165, user Q2=A).
     for sb in sorted(_sibs(s)):
-        if _primary_spouse(sb, c):
+        if _formal_married(_fam(sb), sb, c, chars, spouse_back=spouse_back):
             sbf = _female(sb)
             older = _older(sb, s)           # is the sibling older than the subject?
             if sbf is not None and older is not None:
@@ -1815,7 +2009,7 @@ def kin_key(cache, subject, cid, chars=None, spouse_back=None, rev=None, anc_mem
                     return "brother_in_law_older" if older else "brother_in_law_younger"
                 return "sister_in_law_older" if older else "sister_in_law_younger"
             return "sister_in_law" if c_female else "brother_in_law"
-    for sid in sorted(_primary_spouses(s)):
+    for sid in sorted(sp_s):
         if c in _sibs(sid):
             # v109: the spouse's own sibling was the coarse 姻亲兄弟/姻亲姊妹 whatever the sexes and
             # the seniority; real Chinese usage names it (the wife's elder brother 内兄, her younger
@@ -6072,18 +6266,41 @@ class Facts:
         if player is not None and pid == int(player):
             # `merge_spouse_latch` mutates in place, so a copy must be passed (see consort_of_line).
             pfam = dict(pfam)
-            for _k in ("primary_spouse", "spouse", "concubine"):
+            for _k in ("primary_spouse", "spouse", "concubine",
+                       "former_spouses", "former_concubines"):
                 if _k in pfam:
                     pfam[_k] = list(pfam[_k] or [])
             pfam = self.merge_spouse_latch(pfam, self.as_of, owner=int(player))
-        kind = marriage_slot_of(pfam, cid)
-        if not kind:
-            kind = marriage_slot_of((chars.get(str(cid)) or {}).get("family") or {}, pid)
-        female = self._is_female(pid)
-        if kind == "spouse":
-            return kin_text("husband" if female else "wife")
-        if kind == "concubine":
-            return "男宠" if female else "妾"
+        ps_s, sec_s, conc_s, fsp_s, _fcc_s = split_marital_slots(
+            pfam, cid=pid, spouse_back=self._spouse_back_index(), chars=chars)
+        cf = self._sex_of(cid)
+        sf = self._sex_of(pid)
+        pair_fem = cf if cf is not None else ((not sf) if sf is not None else None)
+        if cid in ps_s:
+            if pair_fem is None:
+                return kin_text("spouse")
+            if sec_s:
+                return kin_text("primary_wife" if pair_fem else "primary_husband")
+            return kin_text("wife" if pair_fem else "husband")
+        if cid in sec_s:
+            if pair_fem is None:
+                return kin_text("spouse")
+            return kin_text("secondary_wife" if pair_fem else "secondary_husband")
+        if cid in conc_s:
+            if pair_fem is None:
+                return kin_text("concubine")
+            return kin_text("concubine" if pair_fem else "male_concubine")
+        # Formal reverse fallback only (when subject's own record lacks the edge); NEVER reverse
+        # concubinage (concubine -> concubinist returns '', v165 user Q3=A).
+        if cid not in fsp_s:
+            cfam = (chars.get(str(cid)) or {}).get("family") or {}
+            c_slot = marriage_slot_of(cfam, pid, cid=cid, chars=chars)
+            if c_slot in ("primary_spouse", "secondary_spouse"):
+                if pair_fem is None:
+                    return kin_text("spouse")
+                if ps_s:
+                    return kin_text("secondary_wife" if pair_fem else "secondary_husband")
+                return kin_text("wife" if pair_fem else "husband")
         return ""
 
     def _court_roster(self, subject, date=None):
@@ -6681,15 +6898,30 @@ class Facts:
         fath, moth = self._parent_maps()
         return set(fath.get(int(cid)) or []) | set(moth.get(int(cid)) or [])
 
+    def _formal_spouse_ids(self, cid):
+        """Current FORMAL spouses of `cid` (primary ∪ secondary, excluding concubines and former
+        spouses), with formal reverse edges unioned (v165, user Q2=A)."""
+        try:
+            cid = int(cid)
+        except (TypeError, ValueError):
+            return set()
+        chars = self.cache.get("characters") or {}
+        fam = (chars.get(str(cid)) or {}).get("family") or {}
+        ps, sec, _cc, _fsp, _fcc = split_marital_slots(
+            fam, cid=cid, spouse_back=self._spouse_back_index(), chars=chars)
+        return set(ps) | set(sec)
+
     def _primary_spouse_ids(self, cid):
-        """Current primary spouses of `cid`. A reverse edge counts only when the other side records
-        it as primary too, the same two-way union `kin_key`'s level 11 makes: affinal words belong
-        to a primary marriage, so a concubine's brother is not a brother-in-law."""
-        out = set(self._fam_ids(cid, "primary_spouse"))
-        for y in (self._spouse_back_index().get(int(cid)) or []):
-            if int(cid) in set(self._fam_ids(y, "primary_spouse")):
-                out.add(int(y))
-        return out
+        """Current primary spouses of `cid` (without secondary spouses or concubines; v165)."""
+        try:
+            cid = int(cid)
+        except (TypeError, ValueError):
+            return set()
+        chars = self.cache.get("characters") or {}
+        fam = (chars.get(str(cid)) or {}).get("family") or {}
+        ps, _sec, _cc, _fsp, _fcc = split_marital_slots(
+            fam, cid=cid, spouse_back=self._spouse_back_index(), chars=chars)
+        return set(ps)
 
     def _older_ids(self, a, b):
         """Whether `a` is older than `b`; None when a birth date is missing (twins go by cid)."""
@@ -6790,7 +7022,7 @@ class Facts:
             return ""
         kf = self._sex_of(kid)
         if kf is None:
-            return kin_text("grandchild_spouse_wife" if gf else "grandchild_spouse_husband")
+            return kin_text("grandchild_spouse_wife" if gf is False else "grandchild_spouse_husband")
         if kf is False:
             return kin_text("grandson_wife_son" if gf is False else "granddaughter_husband_son")
         return kin_text("grandson_wife_daughter" if gf is False else "granddaughter_husband_daughter")
@@ -6853,33 +7085,33 @@ class Facts:
             return len(words) >= limit
 
         # (1) the spouse's own siblings -- the route the cascade can only answer coarsely
-        for sp in sorted(self._primary_spouse_ids(s)):
+        for sp in sorted(self._formal_spouse_ids(s)):
             if c in self._sibling_ids(sp) and _add(self._spouse_sibling_word(s, sp, c)):
                 return words
         # (2) one's own siblings' spouses
         for sb in sorted(self._sibling_ids(s)):
-            if c in self._primary_spouse_ids(sb) and _add(self._sibling_spouse_word(s, sb, c)):
+            if c in self._formal_spouse_ids(sb) and _add(self._sibling_spouse_word(s, sb, c)):
                 return words
         # (3) one's children's spouses
         cf = self._sex_of(c)
         for kid in sorted(self._child_ids(s)):
-            if c in self._primary_spouse_ids(kid):
+            if c in self._formal_spouse_ids(kid):
                 if cf is not None and _add(kin_text("daughter_in_law" if cf else "son_in_law")):
                     return words
         # (4) the spouse's parents
-        for sp in sorted(self._primary_spouse_ids(s)):
+        for sp in sorted(self._formal_spouse_ids(s)):
             if c in self._parent_ids(sp) and _add(self._spouse_parent_word(s, sp, c)):
                 return words
         # (5) the spouse's siblings' spouses
-        for sp in sorted(self._primary_spouse_ids(s)):
+        for sp in sorted(self._formal_spouse_ids(s)):
             for sb in sorted(self._sibling_ids(sp)):
-                if c in self._primary_spouse_ids(sb) \
+                if c in self._formal_spouse_ids(sb) \
                         and _add(self._co_sibling_in_law_word(s, sp, sb, c)):
                     return words
         # (6) a parent's other spouse (继父/继母), never a parent of one's own
         if c not in self._parent_ids(s):
             for par in sorted(self._parent_ids(s)):
-                if c in self._primary_spouse_ids(par):
+                if c in self._formal_spouse_ids(par):
                     if cf is not None and _add(kin_text("step_mother" if cf else "step_father")):
                         return words
         # ---- v128 routes: the ties the six above never named. Appended after them so a new route
@@ -6888,32 +7120,32 @@ class Facts:
         # (7) a parent's sibling's spouse (伯母/婶母/姑父/舅母/姨父)
         for par in sorted(parents_s):
             for sib in sorted(self._sibling_ids(par)):
-                if sib in parents_s or c not in self._primary_spouse_ids(sib):
+                if sib in parents_s or c not in self._formal_spouse_ids(sib):
                     continue
                 if _add(self._parent_sibling_spouse_word(s, par, sib, c)):
                     return words
         # (8) a sibling's child's spouse (侄媳/侄女婿/甥媳/甥女婿)
         for sib in sorted(self._sibling_ids(s)):
             for kid in sorted(self._child_ids(sib)):
-                if c in self._primary_spouse_ids(kid) \
+                if c in self._formal_spouse_ids(kid) \
                         and _add(self._sibling_child_spouse_word(s, sib, kid, c)):
                     return words
         # (9) a grandchild's spouse (孙媳/孙女婿/外孙媳/外孙女婿)
         for kid in sorted(self._child_ids(s)):
             for gc in sorted(self._child_ids(kid)):
-                if c in self._primary_spouse_ids(gc) \
+                if c in self._formal_spouse_ids(gc) \
                         and _add(self._grandchild_spouse_word(s, kid, gc, c)):
                     return words
         # (10) a child's spouse's parents (亲家公/亲家母)
         for kid in sorted(self._child_ids(s)):
-            for sp in sorted(self._primary_spouse_ids(kid)):
+            for sp in sorted(self._formal_spouse_ids(kid)):
                 if c in self._parent_ids(sp) and c not in parents_s and c != s:
                     if cf is not None and _add(kin_text(
                             "child_spouse_mother" if cf else "child_spouse_father")):
                         return words
         # (11) a parent's spouse's child by another partner (继兄/继弟/继姐/继妹)
         for par in sorted(parents_s):
-            for sp in sorted(self._primary_spouse_ids(par)):
+            for sp in sorted(self._formal_spouse_ids(par)):
                 if sp in parents_s:
                     continue
                 for kid in sorted(self._child_ids(sp) - self._child_ids(par)):
@@ -6921,11 +7153,13 @@ class Facts:
                         continue
                     if _add(self._step_sibling_word(s, kid)):
                         return words
-        # (12) the father's concubine (庶母)
+        # (12) the father's concubine (庶母; kept per v165 user Q4=A)
         for par in sorted(parents_s):
             if self._sex_of(par) is not False:
                 continue
-            for conc in sorted(self._fam_ids(par, "concubine")):
+            par_fam = ((self.cache.get("characters") or {}).get(str(par)) or {}).get("family") or {}
+            _, _, par_concs, _, _ = split_marital_slots(par_fam, cid=par)
+            for conc in sorted(par_concs):
                 if conc != c or conc == s or conc in parents_s:
                     continue
                 if _add(kin_text("concubine_mother")):
@@ -6937,11 +7171,11 @@ class Facts:
                     continue
                 side = "pat" if (self._sex_of(par) is False and self._sex_of(sib) is False) else "mat"
                 for cousin in sorted(self._child_ids(sib)):
-                    if c in self._primary_spouse_ids(cousin) \
+                    if c in self._formal_spouse_ids(cousin) \
                             and _add(self._cousin_spouse_word(s, cousin, c, side)):
                         return words
         # (14) the wife's brother's child (内侄/内侄女)
-        for sp in sorted(self._primary_spouse_ids(s)):
+        for sp in sorted(self._formal_spouse_ids(s)):
             if self._sex_of(sp) is not True:
                 continue
             for sib in sorted(self._sibling_ids(sp)):
@@ -6990,12 +7224,9 @@ class Facts:
         return ""
 
     def _former_spouse_index(self):
-        """{cid: {former spouse ids}} over every ended marriage in the cache, both directions.
-
-        Built once per Facts. The save does not reliably write the same marriage into both
-        records, so a one-sided read loses half the edges; current spouses are not removed here
-        (`_former_ids` subtracts the snapshot's own current set at lookup).
-        """
+        """{cid: {former FORMAL spouse ids}} over every ended formal marriage in the cache, both
+        directions (v165: `former_concubines` is strictly kept out so a former concubine never
+        generates in-law words like 前儿媳/前嫂/前岳父)."""
         idx = getattr(self, "_former_idx", None)
         if idx is not None:
             return idx
@@ -7005,34 +7236,38 @@ class Facts:
                 continue
             cid = int(k)
             fam = rec.get("family") or {}
-            for key in ("former_spouses", "former_concubines"):
-                for x in (fam.get(key) or []):
-                    if not isinstance(x, int) or x == cid:
-                        continue
-                    idx.setdefault(cid, set()).add(x)
-                    idx.setdefault(x, set()).add(cid)
+            for x in (fam.get("former_spouses") or []):
+                if not isinstance(x, int) or x == cid:
+                    continue
+                idx.setdefault(cid, set()).add(x)
+                idx.setdefault(x, set()).add(cid)
         self._former_idx = idx
         return idx
 
-    def _current_spouse_ids(self, cid):
-        """Current spouses of `cid` (primary/spouse/concubine), reverse edges unioned."""
+    def _former_concubine_ids(self, cid):
+        """Directed former concubines of `cid` only (never reversed; excludes current formal spouses
+        and active concubines; v165)."""
         try:
             cid = int(cid)
         except (TypeError, ValueError):
             return set()
-        out = set(self._fam_ids(cid, "primary_spouse")) | set(self._fam_ids(cid, "spouse")) \
-            | set(self._fam_ids(cid, "concubine"))
-        out |= set(self._spouse_back_index().get(cid) or ())
-        out.discard(cid)
-        return out
+        chars = self.cache.get("characters") or {}
+        fam = (chars.get(str(cid)) or {}).get("family") or {}
+        _ps, _sec, _cc, _fsp, fcc = split_marital_slots(
+            fam, cid=cid, spouse_back=self._spouse_back_index(), chars=chars)
+        return set(fcc)
+
+    def _current_spouse_ids(self, cid):
+        """Current FORMAL spouses of `cid` (primary ∪ secondary), reverse edges unioned (v165)."""
+        return self._formal_spouse_ids(cid)
 
     def _former_ids(self, cid):
-        """Ended-marriage partners of `cid`: the former index minus the current spouse set."""
+        """Ended FORMAL marriage partners of `cid`: the former index minus the current formal set."""
         try:
             cid = int(cid)
         except (TypeError, ValueError):
             return set()
-        return set(self._former_spouse_index().get(cid) or ()) - self._current_spouse_ids(cid)
+        return set(self._former_spouse_index().get(cid) or ()) - self._formal_spouse_ids(cid)
 
     def _former_end(self, link, other, cut=None):
         """(kind, date, who) for the marriage of `link` and `other`, or None when still open.
@@ -7089,14 +7324,19 @@ class Facts:
             return memo[s]
         idx = self._former_spouse_index()
         own = self._former_ids(s)
-        cand = set(own)
-        for sp in own:                            # the former spouse's own family (f5-f7)
+        own_fconc = self._former_concubine_ids(s)
+        cand = set(own) | set(own_fconc)
+        for sp in own:                            # the former formal spouse's own family (f5-f7)
             cand |= self._parent_ids(sp) | self._sibling_ids(sp)
             for sib in self._sibling_ids(sp):
-                cand |= set(self._primary_spouse_ids(sib))
+                cand |= set(self._formal_spouse_ids(sib))
         for ids in (self._child_ids(s), self._sibling_ids(s), self._parent_ids(s)):
             for x in ids:
                 cand |= set(idx.get(int(x)) or ())
+        # Father's former concubine -> 前庶母/庶母 (kept per v165 user Q4=A)
+        for par in self._parent_ids(s):
+            if self._sex_of(par) is False:
+                cand |= self._former_concubine_ids(par)
         memo[s] = cand
         return cand
 
@@ -7142,38 +7382,45 @@ class Facts:
             return base
 
         idx = self._former_spouse_index()
-        own = set(idx.get(s) or ())
-        if own:
-            own -= self._current_spouse_ids(s)
+        own = self._former_ids(s)
+        own_fconc = self._former_concubine_ids(s)
         links = []
         for kind, ids in (("child", self._child_ids(s)),
                           ("sibling", self._sibling_ids(s)),
                           ("parent", self._parent_ids(s))):
             for x in ids:
                 if c in (idx.get(int(x)) or ()) and c in self._former_ids(x):
-                    links.append((kind, int(x)))
-        if not own and not links:
+                    links.append((kind, int(x), False))
+                elif kind == "parent" and self._sex_of(x) is False \
+                        and c in self._former_concubine_ids(x):
+                    links.append(("parent", int(x), True))
+        if not own and not own_fconc and not links:
             return out
 
-        # (a) the subject's own ended marriage: 前妻/前夫, 先妻/先夫, 前妾/前男宠
+        # (a) the subject's own ended marriage: 前妻/前夫, 先妻/先夫, 前妾/前男宠 (directed)
         if c in own:
             # The subject's own record is never pruned, so an undated end here can only be a
             # divorce the flow table did not parse; a death would have a date.
             end = self._former_end(s, c, cut) or ("divorce", "", "divorce")
             fem = self._sex_of(c)
             if end[2] != "link" and fem is not None:
-                if c in set(self._fam_ids(s, "former_concubines")):
-                    _add(kin_text("former_concubine" if fem else "former_consort"))
-                elif end[0] == "divorce":
+                if end[0] == "divorce":
                     _add(kin_text("former_wife" if fem else "former_husband"))
                 else:
                     _add(kin_text("departed_wife" if fem else "departed_husband"))
                 if len(out) >= limit:
                     return out
+        elif c in own_fconc:
+            end = self._former_end(s, c, cut) or ("divorce", "", "divorce")
+            fem = self._sex_of(c)
+            if end[2] != "link" and fem is not None:
+                _add(kin_text("former_concubine" if fem else "former_consort"))
+                if len(out) >= limit:
+                    return out
 
-        # (b) a relative's ended marriage: a child's spouse, a sibling's spouse, a parent's spouse
+        # (b) a relative's ended formal marriage (plus father's former concubine -> 庶母/前庶母)
         superseded = bool(self._spouse_kind_of(c, s)) if links else False
-        for kind, link in links:
+        for kind, link, is_fconc in links:
             end = self._former_end(link, c, cut)
             if not end and not superseded:
                 continue
@@ -7187,13 +7434,12 @@ class Facts:
             else:
                 if fem is None or c in self._parent_ids(s):
                     continue
-                conc = c in set(self._fam_ids(link, "former_concubines"))
-                base = kin_text("concubine_mother" if conc
+                base = kin_text("concubine_mother" if is_fconc
                                 else ("step_mother" if fem else "step_father"))
             if _add(_inlaw(base, end, superseded)):
                 return out
 
-        # (c) the family of the subject's own ended marriage: 岳父/岳母/公公/婆婆 and 连襟/妯娌
+        # (c) the family of the subject's own ended FORMAL marriage: 岳父/岳母/公公/婆婆 & 连襟/妯娌
         for sp in sorted(own):
             end = self._former_end(s, sp, cut)
             if not end or end[2] == "link":
@@ -7202,7 +7448,7 @@ class Facts:
                 if par == c and _add(_inlaw(self._spouse_parent_word(s, sp, par), end, False)):
                     return out
             for sib in sorted(self._sibling_ids(sp)):
-                for co in sorted(self._primary_spouse_ids(sib)):
+                for co in sorted(self._formal_spouse_ids(sib)):
                     if co == c and _add(_inlaw(
                             self._co_sibling_in_law_word(s, sp, sib, co), end, False)):
                         return out
@@ -7607,6 +7853,10 @@ class Facts:
         for a in self.affinal_kin_words_for(c, s):
             _put("affinal", a, "affinal")
         for fw in self.former_kin_words_for(c, s, date=date):
+            # Suppress redundant 前W when the active role W is already present in this chain
+            # (e.g. a woman who married two of the subject's sons in turn: keep 儿媳, drop 前儿媳; v165).
+            if fw.startswith("前") and fw[1:] in seen:
+                continue
             _put("former", fw, "former")
         if self.is_patron_of(c, date=date, subject=s):
             _put("patron", L.loc(self.table, "game_concept_merchant_patron") or "庇护者",
@@ -7754,14 +8004,17 @@ class Facts:
             if _k in pfam:
                 pfam[_k] = list(pfam[_k] or [])
         pfam = self.merge_spouse_latch(pfam, self.as_of, owner=int(pid))
+        chars = self.cache.get("characters") or {}
+        ps_p, sec_p, cc_p, _fsp_p, _fcc_p = split_marital_slots(pfam, cid=int(pid), chars=chars)
+        fem_p = self._is_female(pid)
         kind = ""
-        if cid in (pfam.get("primary_spouse") or []):
-            kind = "妻"
-        elif cid in (pfam.get("spouse") or []):
-            kind = "妻"
-        elif cid in (pfam.get("concubine") or []):
+        if int(cid) in ps_p:
+            kind = ("正夫" if fem_p else "正妻") if sec_p else ("夫" if fem_p else "妻")
+        elif int(cid) in sec_p:
+            kind = "次夫" if fem_p else "次妻"
+        elif int(cid) in cc_p:
             # the rank word follows the subject's sex (same rule as the biography's concubine labels)
-            kind = "男宠" if self._is_female(pid) else "妾"
+            kind = "男宠" if fem_p else "妾"
         if not kind:
             return ""
         who = self.kin_label(pid, self.as_of)
@@ -7772,9 +8025,10 @@ class Facts:
         # test would always be true), which suppresses the redundant consort rank -- but never the
         # blood tie: her file states the marriage yet not the consanguinity, and left bare the model
         # invents the relation and may even flip the generation (niece read as aunt).
-        own = ((self.cache.get("characters") or {}).get(str(cid)) or {}).get("family") or {}
-        stated = any(pid in (own.get(k) or [])
-                     for k in ("primary_spouse", "spouse", "concubine"))
+        own = (chars.get(str(cid)) or {}).get("family") or {}
+        own_ps, own_sec, _own_cc, _own_fsp, _own_fcc = split_marital_slots(
+            own, cid=int(cid), chars=chars)
+        stated = int(pid) in (own_ps + own_sec)
         if bk:
             # The marriage side is stated by her own rows, so the phrase states the *current* rank
             # instead of "entered as": her file then reads 「本为…之女儿，今为其妻」 and the model
@@ -7792,28 +8046,26 @@ class Facts:
         return self._kin_rev
 
     def _spouse_back_index(self):
-        """Reverse spouse index {cid: [spouse ids…]}: the cache may record a spouse edge only on
-        one side (about 0.65% of reverse edges are missing), so this is built once for `kin_word`'s
-        two-way union."""
+        """Reverse FORMAL spouse index {cid: [formal spouse ids…]} (v165): indexes primary and
+        active secondary spouses only; concubines and former spouses are strictly excluded."""
         if getattr(self, "_spouse_back_idx", None) is None:
             idx = {}
-            for k, rec in (self.cache.get("characters") or {}).items():
+            chars = self.cache.get("characters") or {}
+            for k, rec in chars.items():
                 if not str(k).isdigit() or not isinstance(rec, dict):
                     continue
+                cid = int(k)
                 fam = rec.get("family") or {}
-                for f in ("primary_spouse", "spouse", "concubine"):
-                    for x in (fam.get(f) or []):
-                        if isinstance(x, int):
-                            idx.setdefault(x, []).append(int(k))
+                ps, sec, _cc, _fsp, _fcc = split_marital_slots(fam, cid=cid, chars=chars)
+                for x in ps + sec:
+                    idx.setdefault(x, []).append(cid)
             self._spouse_back_idx = idx
         return self._spouse_back_idx
 
     def spouses_now(self, cid):
-        """Ids of cid's current spouses, reverse edges included and former spouses excluded."""
-        fam = _fam_of(self.cache, cid)
-        out = spouses_now_family(fam)
-        out |= set(self._spouse_back_index().get(int(cid), []))
-        return out
+        """Ids of cid's current FORMAL spouses, reverse edges included; concubines and former
+        spouses excluded (v165)."""
+        return self._formal_spouse_ids(cid)
 
     def kin_attrib_label(self, cid, subject=None, date=None, style="brief",
                          scope=None, base=None):
@@ -8860,7 +9112,7 @@ class Facts:
         if v is None:
             v = (self._chars.get(str(subject)) or {}).get("female")
         if v is None:
-            return "配偶" if kind in ("spouse", "former") else "情偶"
+            return "配偶" if kind in ("spouse", "primary", "secondary", "former") else "情偶"
         fem = bool(v)
         if kind == "concubine":
             return "男宠" if fem else "妾"
@@ -8868,6 +9120,10 @@ class Facts:
             return "前男宠" if fem else "前妾"
         if kind == "former":
             return "前夫" if fem else "前妻"
+        if kind == "primary":
+            return "正夫" if fem else "正妻"
+        if kind == "secondary":
+            return "次夫" if fem else "次妻"
         return "夫" if fem else "妻"
 
     def _consort_word(self, owner, other):
@@ -14287,21 +14543,88 @@ class Facts:
         for key in ("primary_spouse", "spouse", "concubine",
                     "former_spouses", "former_concubines"):
             fam.setdefault(key, [])
-        # rank can evolve across saves (concubine → wife): keep the strongest (rank in cache_lib)
+        # rank can evolve across saves (concubine → wife): keep the strongest (rank in cache_lib),
+        # along with the earliest recorded `since` so multiple historical primary spouses can be
+        # ordered when `fam["primary_spouse"]` was cleared on death (v165).
         rank = cl._SPOUSE_KIND_RANK
         best = {}
+        best_since = {}
         for r in rows:
             k = r["kind"]
             if k not in rank:
                 continue
-            if r["other"] not in best or rank[k] < rank[best[r["other"]]]:
-                best[r["other"]] = k
+            o = r["other"]
+            s_dt = r.get("since") or r.get("first_seen") or ""
+            if o not in best or rank[k] < rank[best[o]]:
+                best[o] = k
+                best_since[o] = s_dt
+            elif rank[k] == rank[best[o]] and s_dt and (
+                    not best_since.get(o) or cl.date_key(s_dt) < cl.date_key(best_since[o])):
+                best_since[o] = s_dt
+        _fsp_existing = set(fam.get("former_spouses") or [])
+        _fconc_existing = set(fam.get("former_concubines") or [])
+        _ps_existing = [x for x in (fam.get("primary_spouse") or []) if isinstance(x, int)]
+        _cut = as_of or self.as_of
+        _cut_k = cl.date_key(_cut) if _cut else None
+        # Collect latched primary_spouse candidates separately: a character has at most ONE active
+        # primary spouse at a time, so demoted or predeceased historical primary spouses must NOT
+        # be appended beside the current primary spouse (v165: fixes 埃德伯特 two-primary & 奥斯武尔夫
+        # three-primary bugs).
+        _ps_cands = []
         for other, k in best.items():
-            slot = {"primary_spouse": "primary_spouse", "spouse": "spouse",
+            if k == "primary_spouse":
+                _ps_cands.append(other)
+                continue
+            slot = {"spouse": "spouse",
                     "concubine": "concubine", "former_spouse": "former_spouses",
                     "former_concubine": "former_concubines"}[k]
+            if slot == "spouse" and other in _fsp_existing:
+                continue
+            if slot == "concubine" and other in _fconc_existing:
+                continue
             if other not in fam[slot]:
                 fam[slot].append(other)
+        if _ps_cands:
+            if _ps_existing:
+                # Current primary spouse is already recorded in fam: other latched primary spouses
+                # were either demoted to secondary (if still married) or already ended (in fsp).
+                for other in _ps_cands:
+                    if other in _ps_existing or other in _fsp_existing:
+                        continue
+                    if other not in fam["spouse"]:
+                        fam["spouse"].append(other)
+            else:
+                # fam["primary_spouse"] was cleared (e.g. death snapshot): choose the latest
+                # non-ended primary spouse as active primary, put predeceased/former ones into
+                # former_spouses, and any other still-active ones into spouse.
+                def _ended_before_cut(oid):
+                    if oid in _fsp_existing:
+                        return True
+                    d = self._char_death_date(oid)
+                    return bool(d and _cut_k is not None and cl.date_key(d) < _cut_k)
+
+                _alive_ps = [o for o in _ps_cands if not _ended_before_cut(o)]
+                if _alive_ps:
+                    _alive_ps.sort(
+                        key=lambda o: (cl.date_key(best_since.get(o) or "0.0.0"), o),
+                        reverse=True)
+                    chosen = _alive_ps[0]
+                    fam["primary_spouse"].append(chosen)
+                    for o in _alive_ps[1:]:
+                        if o not in fam["spouse"]:
+                            fam["spouse"].append(o)
+                    for o in _ps_cands:
+                        if o not in _alive_ps and o not in fam["former_spouses"]:
+                            fam["former_spouses"].append(o)
+                else:
+                    # All latched primary spouses ended before cut: keep the latest in primary_spouse
+                    # only if none are in former_spouses, otherwise record them in former_spouses.
+                    _ps_cands.sort(
+                        key=lambda o: (cl.date_key(best_since.get(o) or "0.0.0"), o),
+                        reverse=True)
+                    for o in _ps_cands:
+                        if o not in fam["former_spouses"]:
+                            fam["former_spouses"].append(o)
         # a formal wife/consort is no longer listed as concubine: with one person in both fields
         # `_consort_word` prefers 妾 and would read a wife as a concubine
         _formal = set(fam.get("primary_spouse") or []) | set(fam.get("spouse") or [])
@@ -24447,9 +24770,8 @@ def _related_ids(f):
         + (fam.get("former_spouses") or [])
         + (fam.get("former_concubines") or [])))
     add(spouses, 2)
-    cur_wives = list(dict.fromkeys(
-        (fam.get("primary_spouse") or []) + (fam.get("spouse") or [])
-        + (fam.get("concubine") or [])))
+    _ps_cur, _sec_cur, _cc_cur, _fsp_cur, _fcc_cur = split_marital_slots(fam, cid=pid)
+    cur_wives = list(dict.fromkeys(_ps_cur + _sec_cur))
     for sid in cur_wives:
         srec = chars.get(str(sid)) or {}
         add((srec.get("family") or {}).get("father"), 2)
@@ -27333,10 +27655,11 @@ def _kin_counts_line(f, pid, fam, father_id, father_fam):
 # so the row head is written only when the entries do not carry the marriage word themselves; the
 # post-pass `biography._fix_kin_roles` reads this table to leave those words exactly as shipped.
 MARITAL_ROW_WORDS = {
-    "primary_spouse": ("妻子", "丈夫", "配偶", "妻室"),
-    "spouse": ("妻子", "丈夫", "配偶", "妻室"),
-    "ever_spouses": ("妻子", "丈夫", "配偶", "妻室"),
-    "former_spouses": ("前妻", "前夫", "妻子", "丈夫", "配偶", "妻室"),
+    "primary_spouse": ("正妻", "正夫", "妻子", "丈夫", "配偶", "妻室", "夫婿"),
+    "secondary_spouse": ("次妻", "次夫", "侧室", "侧夫", "妻子", "丈夫", "配偶"),
+    "spouse": ("次妻", "次夫", "正妻", "正夫", "妻子", "丈夫", "配偶", "妻室", "夫婿"),
+    "ever_spouses": ("正妻", "正夫", "次妻", "次夫", "妻子", "丈夫", "配偶", "妻室", "夫婿"),
+    "former_spouses": ("前妻", "前夫", "先妻", "先夫", "妻子", "丈夫", "配偶", "妻室", "夫婿"),
     "concubine": ("妾", "男宠"),
     "former_concubines": ("前妾", "前男宠", "妾", "男宠"),
 }
@@ -27383,14 +27706,23 @@ def _consort_row_entry(f, sid, kind="", lineality=False):
         bare = ""
     if bare and nm.endswith(bare) and len(nm) > len(bare):
         head = nm[:-len(bare)].strip()
+        # Strip redundant council-seat prefix 「配偶」 (councillor_spouse) when this marital row
+        # already states 正妻/次妻/妻子/丈夫/前妻/妾 (v165: avoids 「正妻兼配偶X」).
+        if head == "配偶":
+            head = ""
+            nm = bare
+        elif head.endswith("兼配偶"):
+            head = head[:-3]
+            nm = head + bare
     pid = f.cache.get("player_id")
     parts = [kind] if kind else []
-    try:
-        spouse = f._spouse_kind_of(sid)
-    except Exception:                                        # noqa: BLE001
-        spouse = ""
-    if spouse and spouse not in parts:
-        parts.append(spouse)
+    if not parts:
+        try:
+            spouse = f._spouse_kind_of(sid)
+        except Exception:                                    # noqa: BLE001
+            spouse = ""
+        if spouse and spouse not in parts:
+            parts.append(spouse)
     try:
         blood = f.blood_kin_word_for(sid, pid)
     except Exception:                                        # noqa: BLE001
@@ -27793,46 +28125,41 @@ def _protagonist(f):
     def _annotate(ids, lineality=False, kind=""):
         return join_consort_entries(_annotate_pairs(ids, lineality=lineality, kind=kind))
 
-    spouse_ids = list(dict.fromkeys(
-        _asof_ids(f, (fam.get("primary_spouse") or []) + (fam.get("spouse") or []))))
-    # spouses married after this chapter's cut-off date are not listed (the last
-    # snapshot's marital state would leak)
-    spouse_ids = f._spouses_asof(pid, spouse_ids)
-    # Then cut everyone who was no longer a wife or concubine within this chapter's window (a decade
-    # chapter's window runs from the previous decade's cut-off date to as_of; a final or living
-    # biography starts at the campaign start, so nothing is ever cut).
-    spouse_ids = f.spouses_in_window(spouse_ids)
-    # Every household row is emitted twice: the joined text the archive prints, and the same entries
-    # as (text, cid) pairs. The pairs let a section drop the relatives its own material never names
-    # and rebuild the row from the survivors (`biography._household_rows` / `_prune_household_rows`).
-    p["spouse_entries"] = _annotate_pairs(spouse_ids, lineality=True)
+    # Three-tier marital split (v165): primary_spouse / secondary_spouse / former_spouses /
+    # concubine / former_concubines, mutually exclusive and with CK3's stale former_spouses
+    # stripped out of `spouse`.
+    _ps_raw, _sec_raw, _cc_raw, _fsp_raw, _fcc_raw = split_marital_slots(
+        fam, cid=pid, chars=cache.get("characters") or {})
+    _fem_p = f._is_female(pid)
+    primary_ids = f.spouses_in_window(f._spouses_asof(pid, _asof_ids(f, _ps_raw)))
+    secondary_ids = f.spouses_in_window(f._spouses_asof(pid, _asof_ids(f, _sec_raw)))
+    # When secondary spouses are present in this window, label primary as 正妻/正夫 and secondary
+    # as 次妻/次夫; monogamous subjects keep 妻子/丈夫 (user Q1=A).
+    _ps_kind = ("正夫" if _fem_p else "正妻") if secondary_ids else ("丈夫" if _fem_p else "妻子")
+    _sec_kind = "次夫" if _fem_p else "次妻"
+    p["spouse_entries"] = _annotate_pairs(primary_ids, lineality=True, kind=_ps_kind)
     p["spouses"] = join_consort_entries(p["spouse_entries"])
-    # One person enters only one marital category: the save's `family_data` lists the current spouse
-    # again in `former_spouses` / `former_concubines`, so all four categories formed independently
-    # would print "妻室X、前妻X". Priority = print order: wives > former wives > concubines > former.
-    _sp_set = set(spouse_ids)
-    _former_sp = [x for x in _asof_ids(f, fam.get("former_spouses") or [])
-                  if x not in _sp_set]
+    p["secondary_spouse_entries"] = _annotate_pairs(secondary_ids, lineality=True, kind=_sec_kind)
+    p["secondary_spouses"] = join_consort_entries(p["secondary_spouse_entries"])
+    # One person enters only one marital category: priority = primary > secondary > former > concubine > former concubine.
+    _sp_set = set(primary_ids) | set(secondary_ids)
+    _former_sp = [x for x in _asof_ids(f, _fsp_raw) if x not in _sp_set]
     _former_sp = f.spouses_in_window(_former_sp)          # same window rule
-    # a former spouse has no marriage word from `_spouse_kind_of` (they are not married now), so the
-    # row writes it itself: 前妻/前夫 before the chain
     p["former_spouse_entries"] = _annotate_pairs(
-        _former_sp, kind=("前夫" if f._is_female(pid) else "前妻"))
+        _former_sp, kind=("前夫" if _fem_p else "前妻"))
     p["former_spouses"] = join_consort_entries(p["former_spouse_entries"])
-    # concubines (forward `concubine` + reverse `concubinist`, merged and deduped in
-    # the cache)
+    # concubines (forward `concubine` + reverse `concubinist`, merged and deduped in the cache)
     _seen_mar = _sp_set | set(_former_sp)
-    _conc = [x for x in _asof_ids(f, fam.get("concubine") or [])
-             if x not in _seen_mar]
+    _conc = [x for x in _asof_ids(f, _cc_raw) if x not in _seen_mar]
     _conc = f.spouses_in_window(_conc)                    # same window rule
-    p["concubine_entries"] = _annotate_pairs(_conc)
+    p["concubine_entries"] = _annotate_pairs(
+        _conc, kind=("男宠" if _fem_p else "妾"))
     p["concubines"] = join_consort_entries(p["concubine_entries"])
     _seen_mar |= set(_conc)
-    _fconc = [x for x in _asof_ids(f, fam.get("former_concubines") or [])
-              if x not in _seen_mar]
+    _fconc = [x for x in _asof_ids(f, _fcc_raw) if x not in _seen_mar]
     _fconc = f.spouses_in_window(_fconc)                  # same window rule
     p["former_concubine_entries"] = _annotate_pairs(
-        _fconc, kind=("前男宠" if f._is_female(pid) else "前妾"))
+        _fconc, kind=("前男宠" if _fem_p else "前妾"))
     p["former_concubines"] = join_consort_entries(p["former_concubine_entries"])
     child_ids = [c for c in _asof_ids(f, fam.get("child") or []) if f.name(c)]
     # The household list holds every child whose legal father is the protagonist (illegitimate ones
@@ -27874,7 +28201,7 @@ def _protagonist(f):
     # ids of the relatives already named in this profile's kinship rows: the section stage
     # (KinScope.seed) reads this to know a kinship is stated and stops repeating the modifier.
     p["kin_ids"] = sorted({int(x) for x in (
-        list(spouse_ids) + list(_former_sp) + list(_conc) + list(_fconc)
+        list(primary_ids) + list(secondary_ids) + list(_former_sp) + list(_conc) + list(_fconc)
         + list(child_ids) + list(_wife_other or ())
         + list(fam.get("father") or []) + list(fam.get("mother") or [])
         + list(fam.get("siblings") or [])) if isinstance(x, int)})
@@ -28097,19 +28424,26 @@ def _character_profiles(f):
             if prof.get("court_position"):
                 break
         fam = rec.get("family") or {}
-        spouse_ids = list(dict.fromkeys(
-            _asof_ids(f, (fam.get("primary_spouse") or []) + (fam.get("spouse") or []))))
-        # spouses married after this chapter's cut-off date are not listed (same rule
-        # as `_protagonist_facts`)
-        spouse_ids = f._spouses_asof(cid, spouse_ids)
+        _c_ps, _c_sec, _c_cc, _c_fsp, _c_fcc = split_marital_slots(
+            fam, cid=cid, chars=f.cache.get("characters") or {})
+        primary_ids = f._spouses_asof(cid, _asof_ids(f, _c_ps))
+        secondary_ids = f._spouses_asof(cid, _asof_ids(f, _c_sec))
         # Kin are always "title + name" (`kin_label`), never the bare name; a
         # matrilineal marriage adds the lineality and the children's affiliation per
         # spouse.
         prof["spouses"] = "、".join(
             f.kin_label(s) + (f.marriage_lineality_note(cid, s, before=f.as_of) or "")
-            for s in spouse_ids if f.name(s))
+            for s in primary_ids if f.name(s))
+        prof["secondary_spouses"] = "、".join(
+            f.kin_label(s) + (f.marriage_lineality_note(cid, s, before=f.as_of) or "")
+            for s in secondary_ids if f.name(s))
+        _c_used = set(primary_ids) | set(secondary_ids)
+        prof["former_spouses"] = "、".join(
+            f.kin_label(s) for s in _asof_ids(f, _c_fsp)
+            if s not in _c_used and f.name(s))
         prof["concubines"] = "、".join(
-            f.kin_label(s) for s in _asof_ids(f, fam.get("concubine") or []) if f.name(s))
+            f.kin_label(s) for s in _asof_ids(f, _c_cc)
+            if s not in _c_used and f.name(s))
         # Consort / blood-kin row: the program supplies whom she was taken by when her own profile cannot
         # show it (otherwise the protagonist's profile lists her as a concubine while her own says
         # "终生未嫁"). It goes into the label sentence (`biography._profile_lines`), the first line the
@@ -28195,7 +28529,7 @@ def _character_profiles(f):
         # ids of the relatives this profile's kinship rows already named (see the
         # same-named field in `_protagonist_facts`)
         prof["kin_ids"] = sorted({int(x) for x in (
-            list(spouse_ids) + list(_conc_ids) + list(child_ids)
+            list(primary_ids) + list(secondary_ids) + list(_conc_ids) + list(child_ids)
             + list(fam.get("father") or []) + list(fam.get("mother") or [])
             + list(fam.get("siblings") or [])
             + ([rf] if rf_known and isinstance(rf, int) else [])) if isinstance(x, int)})
@@ -31498,38 +31832,41 @@ def _genealogy_groups(f, cid, date):
     spouses under `former_spouses` (v113)."""
     cache = f.cache
     rec = (cache.get("characters") or {}).get(str(cid)) or {}
-    # the marriage latch is merged into the genealogy, from the same source as `_protagonist_facts`,
-    # but only for the person it belongs to: every other generation reads its own save record
-    fam = f.merge_spouse_latch(rec.get("family") or {}, date, owner=cid)
+    # the marriage latch is merged into a copy of the family dict, so we never mutate rec["family"]
+    _rfam = rec.get("family") or {}
+    _fam_copy = {k: list(v) if isinstance(v, list) else v for k, v in _rfam.items()}
+    fam = f.merge_spouse_latch(_fam_copy, date, owner=cid)
     fem = f._is_female(cid)
-    spouses = [x for x in _asof_ids(f, fam.get("primary_spouse") or [], date)]
-    side = [x for x in _asof_ids(f, fam.get("spouse") or [], date) if x not in set(spouses)]
+    _ps_raw, _sec_raw, _cc_raw, _fsp_raw, _fcc_raw = split_marital_slots(
+        fam, cid=cid, chars=cache.get("characters") or {})
+    spouses = list(_asof_ids(f, _ps_raw, date))
+    side = [x for x in _asof_ids(f, _sec_raw, date) if x not in set(spouses)]
     used = set(spouses) | set(side)
 
-    def _fresh(key):
+    def _fresh_list(raw):
         out = []
-        for x in _asof_ids(f, fam.get(key) or [], date):
+        for x in _asof_ids(f, raw, date):
             if x in used:
                 continue
             used.add(x)
             out.append(x)
         return out
 
-    conc = _fresh("concubine")
-    fconc = _fresh("former_concubines")
+    conc = _fresh_list(_cc_raw)
+    fconc = _fresh_list(_fcc_raw)
+    fsp = _fresh_list(_fsp_raw)
     kids = list(_asof_ids(f, fam.get("child") or [], date))
     groups = [
         ("父", "father", list(_asof_ids(f, fam.get("father") or [], date))),
         ("母", "mother", list(_asof_ids(f, fam.get("mother") or [], date))),
         ("正夫" if fem else "正妻", "spouse", spouses),
-        ("侧夫" if fem else "侧室", "side_spouse", side),
+        ("次夫" if fem else "次妻", "side_spouse", side),
         ("男宠" if fem else "妾", "concubine", conc),
         ("前男宠" if fem else "前妾", "former_concubine", fconc),
         ("儿子", "son", [x for x in kids if not bool(f._is_female(x))]),
         ("女儿", "daughter", [x for x in kids if bool(f._is_female(x))]),
         ("兄弟姊妹", "sibling", list(_asof_ids(f, fam.get("siblings") or [], date))),
-        ("前夫" if fem else "前妻", "former_spouse",
-         [x for x in _asof_ids(f, fam.get("former_spouses") or [], date) if x not in used]),
+        ("前夫" if fem else "前妻", "former_spouse", fsp),
     ]
     return [(w, k, [x for x in ids if isinstance(x, int)]) for (w, k, ids) in groups]
 
@@ -31964,13 +32301,16 @@ def genealogy_tree(f):
         if x in blood or x in spouse_of:
             continue
         fem = bool(f._is_female(x))
-        fam = f.merge_spouse_latch((chars.get(str(x)) or {}).get("family") or {}, f.as_of,
-                                  owner=x)
-        for key, word in (("primary_spouse", "配"), ("spouse", "侧室" if fem else "侧夫"),
-                          ("concubine", "妾" if fem else "男宠"),
-                          ("former_concubines", "前妾" if fem else "前男宠"),
-                          ("former_spouses", "前妻" if fem else "前夫")):
-            hit = next((y for y in (fam.get(key) or [])
+        _rfam_x = (chars.get(str(x)) or {}).get("family") or {}
+        fam = f.merge_spouse_latch(
+            {k: list(v) if isinstance(v, list) else v for k, v in _rfam_x.items()},
+            f.as_of, owner=x)
+        _x_ps, _x_sec, _x_cc, _x_fsp, _x_fcc = split_marital_slots(fam, cid=x)
+        for ids_tier, word in ((_x_ps, "配"), (_x_sec, "次妻" if fem else "次夫"),
+                               (_x_cc, "妾" if fem else "男宠"),
+                               (_x_fcc, "前妾" if fem else "前男宠"),
+                               (_x_fsp, "前妻" if fem else "前夫")):
+            hit = next((y for y in ids_tier
                         if isinstance(y, int) and y in node_set and y in blood), None)
             if hit is not None:
                 spouse_of[x] = hit
@@ -31982,16 +32322,18 @@ def genealogy_tree(f):
     # clansmen's own spouse lists. The rank word follows the BEAD's own sex, as in the loop above.
     unmatched = [x for x in node_set if x not in blood and x not in spouse_of]
     if unmatched:
-        rank = {"primary_spouse": 0, "spouse": 1, "concubine": 2,
+        rank = {"primary_spouse": 0, "secondary_spouse": 1, "concubine": 2,
                 "former_concubines": 3, "former_spouses": 4}
         index = {}
         for y in sorted(node_set):
             if y not in blood:
                 continue
             fam_y = (chars.get(str(y)) or {}).get("family") or {}
-            for key in ("primary_spouse", "spouse", "concubine",
-                        "former_concubines", "former_spouses"):
-                for z in (fam_y.get(key) or []):
+            _y_ps, _y_sec, _y_cc, _y_fsp, _y_fcc = split_marital_slots(fam_y, cid=y)
+            for key, ids_tier in (("primary_spouse", _y_ps), ("secondary_spouse", _y_sec),
+                                  ("concubine", _y_cc), ("former_concubines", _y_fcc),
+                                  ("former_spouses", _y_fsp)):
+                for z in ids_tier:
                     if not isinstance(z, int):
                         continue
                     cur = index.get(z)
@@ -32004,7 +32346,7 @@ def genealogy_tree(f):
             fem = bool(f._is_female(x))
             spouse_of[x] = hit[0]
             spouse_word[x] = {"primary_spouse": "配",
-                              "spouse": "侧室" if fem else "侧夫",
+                              "secondary_spouse": "次妻" if fem else "次夫",
                               "concubine": "妾" if fem else "男宠",
                               "former_concubines": "前妾" if fem else "前男宠",
                               "former_spouses": "前妻" if fem else "前夫"}[hit[1]]
@@ -32036,8 +32378,9 @@ def genealogy_tree(f):
             continue
         fam = _tree_family(f, chars, x)
         fem = bool(f._is_female(x))
-        for key, word in (("primary_spouse", "配"), ("spouse", "侧室" if fem else "侧夫")):
-            for y in (fam.get(key) or []):
+        _c_ps, _c_sec, _c_cc, _c_fsp, _c_fcc = split_marital_slots(fam, cid=x)
+        for ids_tier, word in ((_c_ps, "配"), (_c_sec, "次夫" if fem else "次妻")):
+            for y in ids_tier:
                 if not isinstance(y, int) or y == x or y in node_set:
                     continue
                 node_set.add(y)

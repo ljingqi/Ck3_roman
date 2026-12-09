@@ -2696,6 +2696,84 @@ def group_v63b(snap_path):
     print("[V63b] 完成")
 
 
+def group_v165():
+    """v165（三层婚姻分层与妾免姻亲 + 矩阵校验缺陷修复）纯函数断言，不载熔件。"""
+    print("[V165] 三层婚姻分层 (正妻/次妻/妾) + 妾免姻亲 + 矩阵回归")
+    ch = {
+        "1": {"female": False, "birth": "900.1.1", "name_zh": "主角",
+              "family": {"primary_spouse": [2], "spouse": [2, 3, 5], "concubine": [4],
+                         "former_spouses": [5], "former_concubines": [6],
+                         "child": [10], "siblings": [20], "father": [30]}},
+        "2": {"female": True, "birth": "902.1.1", "name_zh": "正妻",
+              "family": {"primary_spouse": [1], "spouse": [1], "father": [21], "siblings": [22]}},
+        "21": {"female": False, "birth": "880.1.1", "name_zh": "正妻之父", "family": {"child": [2, 22]}},
+        "22": {"female": False, "birth": "900.5.1", "name_zh": "正妻之兄", "family": {"father": [21], "siblings": [2]}},
+        "3": {"female": True, "birth": "904.1.1", "name_zh": "次妻",
+              "family": {"primary_spouse": [1], "spouse": [1], "father": [31], "siblings": [32]}},
+        "31": {"female": False, "birth": "881.1.1", "name_zh": "次妻之父", "family": {"child": [3, 32]}},
+        "32": {"female": False, "birth": "901.5.1", "name_zh": "次妻之兄", "family": {"father": [31], "siblings": [3]}},
+        "4": {"female": True, "birth": "906.1.1", "name_zh": "侍妾",
+              "family": {"father": [41], "siblings": [42], "child": [43], "concubinist": [1]}},
+        "41": {"female": False, "birth": "882.1.1", "name_zh": "妾之父", "family": {"child": [4, 42]}},
+        "42": {"female": False, "birth": "903.5.1", "name_zh": "妾之兄", "family": {"father": [41], "siblings": [4]}},
+        "43": {"female": False, "birth": "922.1.1", "name_zh": "妾之他子", "family": {"mother": [4]}},
+        "5": {"female": True, "birth": "899.1.1", "name_zh": "前妻", "death": {"date": "925.1.1"},
+              "family": {"former_spouses": [1], "father": [51]}},
+        "51": {"female": False, "birth": "875.1.1", "name_zh": "前妻之父", "family": {"child": [5]}},
+        "6": {"female": True, "birth": "901.1.1", "name_zh": "前妾", "death": {"date": "926.1.1"},
+              "family": {"father": [61]}},
+        "61": {"female": False, "birth": "876.1.1", "name_zh": "前妾之父", "family": {"child": [6]}},
+        "10": {"female": False, "birth": "920.1.1", "name_zh": "儿子",
+               "family": {"father": [1], "concubine": [13]}},
+        "13": {"female": True, "birth": "923.1.1", "name_zh": "子之妾", "family": {}},
+        "20": {"female": False, "birth": "898.1.1", "name_zh": "兄",
+               "family": {"siblings": [1], "father": [30], "concubine": [203]}},
+        "203": {"female": True, "birth": "901.1.1", "name_zh": "兄之妾", "family": {}},
+        "30": {"female": False, "birth": "875.1.1", "name_zh": "父",
+               "family": {"child": [1, 20], "concubine": [301]}},
+        "301": {"female": True, "birth": "890.1.1", "name_zh": "父之妾", "family": {}},
+        # Monogamous remarried
+        "60": {"female": False, "birth": "900.1.1", "name_zh": "单偶男",
+               "family": {"primary_spouse": [610], "spouse": [620, 610], "former_spouses": [620]}},
+        "610": {"female": True, "birth": "901.1.1", "name_zh": "单偶妻", "family": {"primary_spouse": [60]}},
+        "620": {"female": True, "birth": "899.1.1", "name_zh": "亡故元配", "death": {"date": "920.1.1"},
+                "family": {"former_spouses": [60]}},
+        # Grandchild spouse sex check when middle child sex unknown
+        "80": {"female": False, "birth": "850.1.1", "family": {"child": [81]}},
+        "81": {"birth": "875.1.1", "family": {"father": [80], "child": [82]}},
+        "82": {"female": False, "birth": "900.1.1", "family": {"father": [81], "primary_spouse": [83]}},
+        "83": {"female": True, "birth": "901.1.1", "family": {"primary_spouse": [82]}},
+    }
+    cache = {"player_id": 1, "last_date": "945.1.1", "characters": ch}
+    f = F.Facts(cache, {}, os.path.join(ROOT, "data", "names.json"), as_of="945.1.1")
+    sb = f._spouse_back_index()
+    rv = f._kin_rev_index()
+    check("[V165] 多偶正妻/次妻/妾三层区分",
+          F.kin_word(cache, 1, 2, spouse_back=sb, rev=rv) == "正妻"
+          and F.kin_word(cache, 1, 3, spouse_back=sb, rev=rv) == "次妻"
+          and F.kin_word(cache, 1, 4, spouse_back=sb, rev=rv) == "妾",
+          (F.kin_word(cache, 1, 2, spouse_back=sb, rev=rv),
+           F.kin_word(cache, 1, 3, spouse_back=sb, rev=rv),
+           F.kin_word(cache, 1, 4, spouse_back=sb, rev=rv)))
+    check("[V165] 单偶再婚仍为妻子且亡故元配不入次妻",
+          F.kin_word(cache, 60, 610, spouse_back=sb, rev=rv) == "妻子"
+          and F.split_marital_slots(ch["60"]["family"], cid=60, chars=ch)[1] == [],
+          F.split_marital_slots(ch["60"]["family"], cid=60, chars=ch))
+    check("[V165] 次妻参与姻亲 (岳父/内兄, 类别=affinal)",
+          f.kin_chain_words_for(31, 1) == ["岳父"]
+          and f.identity_parts(32, 1, paths=False) == [("affinal", "内兄", "wife_brother_older")],
+          (f.kin_chain_words_for(31, 1), f.identity_parts(32, 1, paths=False)))
+    check("[V165] 妾逆向与妾外家/前妾外家/子之妾/兄之妾全部为空",
+          all(f.kin_chain_words_for(t, s, paths=True) == []
+              for s, t in ((4, 1), (1, 41), (1, 42), (1, 43), (41, 1), (1, 61), (1, 13), (1, 203))),
+          [(s, t, f.kin_chain_words_for(t, s, paths=True))
+           for s, t in ((4, 1), (1, 41), (1, 42), (1, 43), (41, 1), (1, 61), (1, 13), (1, 203))])
+    check("[V165] 父之妾保留庶母", f.kin_chain_words_for(301, 1) == ["庶母"], f.kin_chain_words_for(301, 1))
+    check("[V165] 孙媳性别不倒置 (中代性别缺省)",
+          f.kin_chain_words_for(83, 80) == ["（外）孙媳"], f.kin_chain_words_for(83, 80))
+    print("[V165] 完成")
+
+
 def main():
     snap = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_SNAP
     group_a()
@@ -2720,6 +2798,7 @@ def main():
     group_v62(snap)
     group_v63(snap)
     group_v63b(snap)
+    group_v165()
     print("\n" + "=" * 60)
     print("结果: 全部 PASS" if _OK else "结果: 存在 FAIL")
     return 0 if _OK else 1

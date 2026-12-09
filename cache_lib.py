@@ -1327,7 +1327,8 @@ def family_of(char_obj):
     out = {}
     for key in ("primary_spouse", "spouse", "former_spouses", "child",
                 "father", "mother", "siblings", "real_father",
-                "concubine", "former_concubines"):
+                "concubine", "former_concubines",
+                "concubinist", "former_concubinists"):
         v = fd.get(key)
         if v is None:
             continue
@@ -3996,6 +3997,25 @@ def _extract_snapshot(cache, melt, date_label, _new_deaths=None):
             else:
                 _fam_new[_k] = list(dict.fromkeys(
                     list(_fam_prev.get(_k) or []) + list(_v)))
+        # While the character is alive, drop partners that have moved into former_spouses /
+        # former_concubines from the active spouse / concubine slots so dead or divorced exes
+        # never masquerade as secondary spouses or active concubines (v165).
+        if not c.get("dead_data"):
+            _fsp_now = set(fam.get("former_spouses") or [])
+            if _fsp_now:
+                _ps_now = set(fam.get("primary_spouse") or [])
+                if _fam_new.get("spouse"):
+                    _fam_new["spouse"] = [x for x in _fam_new["spouse"]
+                                          if x not in _fsp_now or x in _ps_now]
+                if not _ps_now and _fam_new.get("primary_spouse"):
+                    _fam_new["primary_spouse"] = [x for x in _fam_new["primary_spouse"]
+                                                  if x not in _fsp_now]
+            _fconc_now = set(fam.get("former_concubines") or [])
+            if _fconc_now:
+                _conc_now = set(fam.get("concubine") or [])
+                if _fam_new.get("concubine"):
+                    _fam_new["concubine"] = [x for x in _fam_new["concubine"]
+                                             if x not in _fconc_now or x in _conc_now]
         rec["family"] = _fam_new
         # All spouses ever held, including those dropped after a divorce or death
         ever = set(rec["family"].get("ever_spouses") or [])

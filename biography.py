@@ -648,6 +648,7 @@ def _marital_row(label, text):
     head = text.split("；")[0].split("、")[0]
     for w in sorted(F.MARITAL_ROW_WORDS["former_concubines"]
                     + F.MARITAL_ROW_WORDS["former_spouses"]
+                    + F.MARITAL_ROW_WORDS["secondary_spouse"]
                     + F.MARITAL_ROW_WORDS["primary_spouse"], key=len, reverse=True):
         if head.startswith(w):
             return text
@@ -667,15 +668,17 @@ def _pairs_or_text(p, ekey, tkey):
 
 
 def _household_rows(facts, p, cid, with_real_parentage, spouse_lbl, former_lbl,
-                    conc_lbl, former_conc_lbl):
+                    conc_lbl, former_conc_lbl, secondary_lbl=""):
     """The household half of the archive as prunable rows, in the order it is written.
 
     Each row carries its people as (text, cid) pairs, so a section can drop the relatives its own
-    material never names (`_prune_household_rows`). Rows: kind `consort` (the four marital rows,
-    which share one sentence), `kids` (one headed block per sex), `kin` (父/母/兄弟姊妹) and `raw`
-    (the birth rank, the real father, the wife's other children, the language notes)."""
+    material never names (`_prune_household_rows`). Rows: kind `consort` (the five marital rows:
+    primary, secondary, former, concubine, former concubine — sharing one sentence), `kids` (one
+    headed block per sex), `kin` (父/母/兄弟姊妹) and `raw` (the birth rank, the real father, the
+    wife's other children, the language notes)."""
     rows = []
     for _lbl, _ek, _tk in ((spouse_lbl, "spouse_entries", "spouses"),
+                           (secondary_lbl, "secondary_spouse_entries", "secondary_spouses"),
                            (former_lbl, "former_spouse_entries", "former_spouses"),
                            (conc_lbl, "concubine_entries", "concubines"),
                            (former_conc_lbl, "former_concubine_entries",
@@ -1013,9 +1016,12 @@ def _profile_lines(facts, cid=None, with_real_parentage=False,
     # court office granted to the protagonist himself, opposite the roster above (cid is None)
     if cid is None and p.get("court_office") and with_court:
         lines.append(f"朝廷职位：{p['court_office']}。")
-    # spouse labels follow the profile subject's sex
+    # spouse labels follow the profile subject's sex; when secondary spouses exist, primary/secondary
+    # are explicitly labelled 正妻/次妻 (正夫/次夫), while monogamous profiles keep 妻室/夫婿 (v165).
     fem = bool(p.get("female"))
-    spouse_lbl = "夫婿" if fem else "妻室"
+    has_sec = bool(p.get("secondary_spouse_entries") or p.get("secondary_spouses"))
+    spouse_lbl = ("正夫" if fem else "正妻") if has_sec else ("夫婿" if fem else "妻室")
+    secondary_lbl = "次夫" if fem else "次妻"
     former_lbl = "前夫" if fem else "前妻"
     conc_lbl = "男宠" if fem else "妾"
     former_conc_lbl = "前男宠" if fem else "前妾"
@@ -1030,7 +1036,7 @@ def _profile_lines(facts, cid=None, with_real_parentage=False,
     # never names (`_prune_household_rows`), so one identical block no longer rides along to every
     # article of the family. The rendered text is byte-identical to the flat form above.
     _rows = _household_rows(facts, p, cid, with_real_parentage, spouse_lbl, former_lbl,
-                            conc_lbl, former_conc_lbl)
+                            conc_lbl, former_conc_lbl, secondary_lbl=secondary_lbl)
     if household_rows is not None:
         household_rows.extend(_rows)
     lines.extend(_render_household_rows(_rows))
@@ -1332,8 +1338,8 @@ def _assassin_kill_lines(facts, cache, k, scope=None):
     def _gword(subject, other, kind):
         if _fi is not None:
             return _fi.kin_word_gendered(subject, other, kind)
-        return {"spouse": "妻", "former": "前妻",
-                "concubine": "妾", "f_concubine": "前妾"}.get(kind, "")
+        return {"spouse": "妻", "primary": "正妻", "secondary": "次妻",
+                "former": "前妻", "concubine": "妾", "f_concubine": "前妾"}.get(kind, "")
 
     bits = []
     seen_bits = set()
@@ -1347,14 +1353,11 @@ def _assassin_kill_lines(facts, cache, k, scope=None):
                 bits.append(f"{label}{_kin_or(facts, cache, x)}")
         for e in [k] + grp:
             _seen_sp = set()      # one relationship word per spouse (see single-subject branch)
-            for key, kind in (("primary_spouse", "spouse"), ("spouse", "spouse"),
-                              ("former_spouses", "former"),
-                              ("concubine", "concubine")):
-                for x in (_fam_of(e).get(key) or []):
-                    try:
-                        x = int(x)
-                    except (TypeError, ValueError):
-                        continue
+            _ps, _sec, _cc, _fsp, _fcc = F.split_marital_slots(_fam_of(e), cid=e.get("id"))
+            _pkind = "primary" if _sec else "spouse"
+            for ids_tier, kind in ((_ps, _pkind), (_sec, "secondary"),
+                                   (_fsp, "former"), (_cc, "concubine")):
+                for x in ids_tier:
                     if x in _seen_sp:
                         continue
                     _seen_sp.add(x)
@@ -1373,16 +1376,12 @@ def _assassin_kill_lines(facts, cache, k, scope=None):
                     continue
                 bits.append(f"{label}{_kin_or(facts, cache, x)}")
         _seen_sp = set()
-        # one relationship word per person: `family_data.former_spouses` also lists current spouses, so
-        # dedupe by id (the two built strings differ); pick order is the loop order, primary spouse first.
-        for key, kind in (("primary_spouse", "spouse"), ("spouse", "spouse"),
-                          ("former_spouses", "former"),
-                          ("concubine", "concubine")):
-            for x in (fam.get(key) or []):
-                try:
-                    x = int(x)
-                except (TypeError, ValueError):
-                    continue
+        # Three-tier marital split (v165): primary / secondary / former / concubine, deduped by id.
+        _ps, _sec, _cc, _fsp, _fcc = F.split_marital_slots(fam, cid=k.get("id"))
+        _pkind = "primary" if _sec else "spouse"
+        for ids_tier, kind in ((_ps, _pkind), (_sec, "secondary"),
+                               (_fsp, "former"), (_cc, "concubine")):
+            for x in ids_tier:
                 if x in _seen_sp:
                     continue
                 _seen_sp.add(x)
@@ -2905,9 +2904,11 @@ def _fix_kin_roles(text, facts, cache, subject_ids=None):
     # replacement (妻子 contains 子)
     all_words = {F.kin_text(k) for k in F.KIN_WORDS}
     all_words = {w for w in all_words if w and len(w) >= 2}
-    # 妻室 is the archive word for a spouse, absent from the kin table, and the former rows write
-    # 前妻/前夫/前妾/前男宠 of their own, so they are added explicitly
-    all_words |= {"妻室"} | set(F.MARITAL_ROW_WORDS["former_spouses"]) \
+    # 妻室 is the archive word for a spouse, absent from the kin table, and the former/secondary
+    # rows write 前妻/前夫/前妾/前男宠/正妻/次妻 of their own, so they are added explicitly
+    all_words |= {"妻室", "夫婿"} | set(F.MARITAL_ROW_WORDS["primary_spouse"]) \
+        | set(F.MARITAL_ROW_WORDS["secondary_spouse"]) \
+        | set(F.MARITAL_ROW_WORDS["former_spouses"]) \
         | set(F.MARITAL_ROW_WORDS["former_concubines"])
     all_words = {w for w in all_words if len(w) >= 2}
     # a name matches as a whole word: a span glued to a compound name by 「·」 (耀国 inside
