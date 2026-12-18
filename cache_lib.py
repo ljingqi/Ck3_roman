@@ -1074,6 +1074,16 @@ def set_melt_memo(enabled):
     return _MELT_MEMO_ON
 
 
+def set_melt_memo_max(cap):
+    """Set the in-process melt memo capacity and evict oldest entries beyond it."""
+    global _MELT_MEMO_MAX
+    _MELT_MEMO_MAX = max(0, int(cap))
+    with _MELT_MEMO_LOCK:
+        while len(_MELT_MEMO) > _MELT_MEMO_MAX:
+            _MELT_MEMO.popitem(last=False)
+    return _MELT_MEMO_MAX
+
+
 def melt_memo_clear():
     """Clear the melt memo; returns how many entries were dropped."""
     with _MELT_MEMO_LOCK:
@@ -1106,6 +1116,9 @@ def _melt_memo_get(key):
 
 def _melt_memo_put(key, data):
     with _MELT_MEMO_LOCK:
+        if _MELT_MEMO_MAX <= 0:
+            _MELT_MEMO.clear()
+            return
         _MELT_MEMO[key] = (key[1], key[2], data)
         _MELT_MEMO.move_to_end(key)
         while len(_MELT_MEMO) > _MELT_MEMO_MAX:
@@ -1132,14 +1145,15 @@ def melt_memo_move(old_path, new_path):
 
 
 def melt_memo_drop(path):
-    """Drop the memo entry for a path (its key is unreachable once archived)."""
-    if not _MELT_MEMO_ON:
+    """Drop any memo entry matching path (works even after the file was removed)."""
+    if not _MELT_MEMO_ON or not path:
         return False
-    key = _melt_memo_key(path)
-    if key is None:
-        return False
+    target = os.path.normcase(os.path.abspath(path))
     with _MELT_MEMO_LOCK:
-        return _MELT_MEMO.pop(key, None) is not None
+        victims = [k for k in _MELT_MEMO if os.path.normcase(k[0]) == target]
+        for k in victims:
+            _MELT_MEMO.pop(k, None)
+        return bool(victims)
 
 
 def load_melt(path, use_memo=True):
@@ -1152,12 +1166,17 @@ def load_melt(path, use_memo=True):
     state is restored on return, and JSON has no cycles, so nothing leaks.
 
     With use_memo the in-process memo is consulted and the same read-only dict is shared
-    (see _MELT_MEMO)."""
+    (see _MELT_MEMO). Before parsing a miss, excess memo slots are evicted first so peak
+    RAM never holds cap+1 parsed melts at once."""
     key = _melt_memo_key(path) if (use_memo and _MELT_MEMO_ON) else None
     if key is not None:
         hit = _melt_memo_get(key)
         if hit is not None:
             return hit
+        with _MELT_MEMO_LOCK:
+            keep = max(0, _MELT_MEMO_MAX - 1)
+            while len(_MELT_MEMO) > keep:
+                _MELT_MEMO.popitem(last=False)
     raw = _read_melt_bytes(path)
     gc_was_on = gc.isenabled()
     if gc_was_on:
@@ -1511,41 +1530,73 @@ def _save_lock(path):
         return lock
 
 
-# Cache-file mtime memo: without it every watch poll re-reads all player caches
-# (several files of 60-160 MB of JSON). Only fully hydrated caches enter this memo.
-_CACHE_LOAD_MEMO = {}   # path -> (mtime, cache_dict)
+# Bounded mtime LRU memo for hydrated player caches. Keeps hot reads fast without
+# pinning every historical campaign's 60-250 MB caches in RAM for the whole process.
+_CACHE_LOAD_MEMO = OrderedDict()   # norm_abspath -> (mtime, cache_dict)
+_CACHE_LOAD_MEMO_LOCK = threading.Lock()
+try:
+    _CACHE_LOAD_MEMO_MAX = max(0, int(os.environ.get("ROMAN_CACHE_MEMO_MAX", "2")))
+except ValueError:
+    _CACHE_LOAD_MEMO_MAX = 2
 # Split large append-only character history fields (`memories`, `trait_history`, `trait_xp`)
-# into per-campaign `history.db` (SQLite WAL) on save (v162).
+# into per-campaign `history.db` (SQLite WAL) on save.
 SPLIT_CACHE_HISTORY = True
 HISTORY_DB_COMPRESS = True
 
 
+def _cache_memo_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def cache_memo_clear():
+    """Clear the in-process hydrated cache memo; returns how many entries were dropped."""
+    with _CACHE_LOAD_MEMO_LOCK:
+        n = len(_CACHE_LOAD_MEMO)
+        _CACHE_LOAD_MEMO.clear()
+    return n
+
+
+def cache_memo_stats():
+    """(number of cached player caches, cap)."""
+    with _CACHE_LOAD_MEMO_LOCK:
+        return len(_CACHE_LOAD_MEMO), _CACHE_LOAD_MEMO_MAX
+
+
 def load_cache(path, fresh=False, include_history=True):
-    """Read a player cache (mtime-memoized); fresh=True forces a re-read.
+    """Read a player cache (bounded mtime-LRU memoized); fresh=True forces a re-read.
 
     `include_history=True` transparently hydrates `memories`, `trait_history` and `trait_xp`
     from `history.db` when `cache["history_store"] == "history.db"`. Pass `include_history=False`
     for lightweight metadata/index reads that do not inspect character histories."""
     if not os.path.isfile(path):
         return new_cache()
-    if not fresh and include_history:
+    mkey = _cache_memo_key(path)
+    if not fresh and include_history and _CACHE_LOAD_MEMO_MAX > 0:
         try:
             mt = os.path.getmtime(path)
         except OSError:
             mt = None
-        hit = _CACHE_LOAD_MEMO.get(path)
-        if hit is not None and hit[0] == mt:
-            return hit[1]
+        with _CACHE_LOAD_MEMO_LOCK:
+            hit = _CACHE_LOAD_MEMO.get(mkey)
+            if hit is not None and hit[0] == mt:
+                _CACHE_LOAD_MEMO.move_to_end(mkey)
+                return hit[1]
     try:
         cache = json_load_file(path)
         if include_history and isinstance(cache, dict) \
                 and cache.get("history_store") == _chist.HISTORY_STORE_NAME:
             _chist.hydrate_cache_history(cache, path, json_loads_bytes)
-        if not fresh and include_history:
+        if not fresh and include_history and _CACHE_LOAD_MEMO_MAX > 0:
             try:
-                _CACHE_LOAD_MEMO[path] = (os.path.getmtime(path), cache)
+                mt2 = os.path.getmtime(path)
             except OSError:
-                pass
+                mt2 = None
+            if mt2 is not None:
+                with _CACHE_LOAD_MEMO_LOCK:
+                    _CACHE_LOAD_MEMO[mkey] = (mt2, cache)
+                    _CACHE_LOAD_MEMO.move_to_end(mkey)
+                    while len(_CACHE_LOAD_MEMO) > _CACHE_LOAD_MEMO_MAX:
+                        _CACHE_LOAD_MEMO.popitem(last=False)
         return cache
     except Exception as e:
         # Corrupt cache file: rename it aside and warn, since treating it as empty is
@@ -1588,7 +1639,8 @@ def save_cache(cache, path, *, split_history=None):
     """Write a player cache atomically, under the per-path write mutex."""
     with _save_lock(path):
         _write_cache_locked(cache, path, split_history=split_history, sync_history=True)
-        _CACHE_LOAD_MEMO.pop(path, None)
+        with _CACHE_LOAD_MEMO_LOCK:
+            _CACHE_LOAD_MEMO.pop(_cache_memo_key(path), None)
 
 
 def update_cache(path, mutate, *, history_needed=True):
@@ -1607,7 +1659,8 @@ def update_cache(path, mutate, *, history_needed=True):
                 split_history=(True if (not history_needed and already_split) else None),
                 sync_history=(history_needed or not already_split),
             )
-            _CACHE_LOAD_MEMO.pop(path, None)
+            with _CACHE_LOAD_MEMO_LOCK:
+                _CACHE_LOAD_MEMO.pop(_cache_memo_key(path), None)
         return cache, result
 
 

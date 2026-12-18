@@ -69,6 +69,26 @@ def read_save_envelope(path):
     return magic, date, player
 
 
+_LOW_PRIORITY_SUBPROCESS = False
+
+
+def _lower_background_priority():
+    """Lower this process to Windows BELOW_NORMAL priority so foreground game and browser stay
+    responsive during background watch/continue polling. Safe no-op on non-Windows platforms."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetPriorityClass.restype = ctypes.c_int
+        below_normal = 0x00004000
+        return bool(k32.SetPriorityClass(k32.GetCurrentProcess(), below_normal))
+    except Exception:
+        return False
+
+
 def melt_save(cfg, save_path, out_path):
     """Melt a save to out_path with `rakaly json` and return out_path. stdout streams into
     the file, so the ~244 MiB JSON is never held in memory; stderr is captured for errors."""
@@ -76,9 +96,12 @@ def melt_save(cfg, save_path, out_path):
     rakaly = cfg.get("rakaly_path") or ""
     if not rakaly or not os.path.isfile(rakaly):
         raise RuntimeError(f"rakaly 不存在: {rakaly} (请在 config.json 配置 rakaly_path)")
+    cflags = (getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+              if (_LOW_PRIORITY_SUBPROCESS and os.name == "nt") else 0)
     with open(out_path, "wb") as fp:
         proc = subprocess.run([rakaly, "json", save_path], stdout=fp,
-                              stderr=subprocess.PIPE, timeout=900)
+                              stderr=subprocess.PIPE, timeout=900,
+                              creationflags=cflags)
     if proc.returncode != 0:
         raise RuntimeError(f"rakaly 失败: {proc.stderr.decode('utf-8', 'replace')[:200]}")
     return out_path
@@ -722,8 +745,11 @@ def _date_scalar(s):
 def active_cache(cfg):
     """(player_id, cache) of the campaign the newest save (by mtime) belongs to, matched by the
     envelope character name, then the save date among a cache's sources (closest timeline wins, since
-    the largest last_date would drift to an old campaign), one melt for playthrough_id, then date."""
-    caches = all_caches(cfg)  # {(pid, playthrough_id): (path, cache)}
+    the largest last_date would drift to an old campaign), one melt for playthrough_id, then date.
+
+    Selection reads only lightweight `_caches_index.json` metadata (`meta_only=True`) and loads the
+    single winning cache from disk so historical campaigns are never hydrated into RAM."""
+    caches = all_caches(cfg, meta_only=True)  # {(pid, playthrough_id): (path, meta)}
     if not caches:
         return None, None
 
@@ -766,7 +792,7 @@ def active_cache(cfg):
             try:
                 tmp = temp_melt_path(cfg, newest["date"])
                 melt_save(cfg, newest["path"], tmp)
-                pt = cl.load_melt(tmp).get("playthrough_id")
+                pt = cl.load_melt(tmp, use_memo=False).get("playthrough_id")
                 try:
                     os.remove(tmp)
                 except OSError:
@@ -782,10 +808,12 @@ def active_cache(cfg):
             if pt:  # within the campaign take the newest cache (the new ruler after succession)
                 key = best([k for k, (_pp, c) in caches.items()
                             if c.get("playthrough_id") == pt])
-            return key[0], caches[key][1]
+            win_path, _meta = caches[key]
+            return key[0], cl.load_cache(win_path)
     # d) nothing matched: fall back to the cache with the newest last_date
     key = best(list(caches))
-    return key[0], caches[key][1]
+    win_path, _meta = caches[key]
+    return key[0], cl.load_cache(win_path)
 
 
 def same_campaign(cache, melt, player_id):
@@ -1770,6 +1798,8 @@ def _process_save(cfg, save, continue_mode=False):
         except OSError:
             pass
         raise
+    finally:
+        cl.clear_dyn_caches()
 
 
 def _prebuild_melt_index(mp, melt, cfg=None, folder=None):
@@ -1810,6 +1840,7 @@ def _sidecar_worker():
     while True:
         item = _SIDECAR_QUEUE.get()
         mp = None
+        melt = None
         cfg = folder = None
         try:
             if item is None:
@@ -1837,6 +1868,9 @@ def _sidecar_worker():
         except Exception as e:
             llm.log(f"  [边车] 预建失败: {e}")
         finally:
+            item = None
+            melt = None
+            cl.clear_dyn_caches()
             if mp is not None:
                 with _SIDECAR_LOCK:
                     _SIDECAR_PENDING.discard(mp)
@@ -2159,6 +2193,7 @@ def _cross_check_reign_ends(cfg, melt, current_player):
 
 _BIO_LOCK = threading.Lock()
 _BIO_PENDING = set()        # queued tasks ((pid, pt), kind, decade), deduplicated; "death"/"decade"
+_BIO_INFLIGHT = set()       # tasks currently executing in _bio_worker_loop
 _BIO_LAST_TRY = {}          # ((pid, pt), kind, decade) -> time.monotonic() of the last attempt
 _BIO_RETRY_SECONDS = 300    # shortest wait before retrying a failed generation
 _BIO_WORKER = None
@@ -2225,7 +2260,7 @@ def _auto_bio(cfg, caches=None):
                         f"但 auto_bio_on_death=false, 跳过")
                 continue
             qkey = (key, "death", None)
-            if qkey in _BIO_PENDING:
+            if qkey in _BIO_PENDING or qkey in _BIO_INFLIGHT:
                 continue
             if now - _BIO_LAST_TRY.get(qkey, 0) < _BIO_RETRY_SECONDS:
                 continue
@@ -2319,7 +2354,7 @@ def _auto_decade_bios(cfg, caches=None):
                 if k in done:
                     continue
                 qkey = (key, "decade", k)
-                if qkey in _BIO_PENDING:
+                if qkey in _BIO_PENDING or qkey in _BIO_INFLIGHT:
                     continue
                 if now - _BIO_LAST_TRY.get(qkey, 0) < _BIO_RETRY_SECONDS:
                     continue
@@ -2533,8 +2568,8 @@ def _prune_cold_melts(cfg, folder, *, only_paths=None, dry_run=False):
             continue
         if not dry_run:
             try:
-                os.remove(mp)
                 cl.melt_memo_drop(mp)
+                os.remove(mp)
             except OSError as e:
                 llm.log(f"  [清理失败] {os.path.basename(mp)}: {e}")
                 continue
@@ -2585,6 +2620,7 @@ def _bio_worker_loop(cfg):
             if pending:
                 key = pending[0]
                 _BIO_PENDING.discard(key)
+                _BIO_INFLIGHT.add(key)
         if key is None:
             time.sleep(2)
             continue
@@ -2684,8 +2720,10 @@ def _bio_worker_loop(cfg):
                     + (f" | {_tb[-2].strip()} @ {_tb[-3].strip()}"
                        if len(_tb) >= 3 else ""))
         finally:
-            if failed:
-                with _BIO_LOCK:
+            cl.clear_dyn_caches()
+            with _BIO_LOCK:
+                _BIO_INFLIGHT.discard(key)
+                if failed:
                     _BIO_LAST_TRY[key] = time.monotonic()
 
 
@@ -2762,7 +2800,12 @@ def step_watch(cfg, continue_mode=False):
     a date that is already among the cache's sources in continue mode. A failure never stops the loop
     and the next round retries, and pending final biographies are checked every round in the background
     thread."""
-    global _WATCH_SESSION
+    global _WATCH_SESSION, _LOW_PRIORITY_SUBPROCESS
+    _LOW_PRIORITY_SUBPROCESS = True
+    _lower_background_priority()
+    # Watch/continue keeps at most 1 hot melt in RAM (frozen bio packets decouple background LLM
+    # rendering from historical melts), avoiding 2-3 concurrent parsed melts in memory.
+    cl.set_melt_memo_max(1)
     # watch opens a new save period and always creates a folder; continue reuses one and
     # keeps the per-run session folder disabled
     _WATCH_SESSION["active"] = not continue_mode
@@ -2798,7 +2841,8 @@ def step_watch(cfg, continue_mode=False):
                 llm.log(f"补录完成: 并入 {n} 个新档")
             else:
                 llm.log("补录完成: 当前战役无新档")
-            continue_anchor = cache
+            continue_anchor = cache_meta_fields(cache)
+            cache = None
         else:
             llm.log("续传模式: 暂无缓存, 等同 watch (首个新存档建立战役)")
         if cfg.get("keep_cold_melts", False):
@@ -2878,12 +2922,12 @@ def step_watch(cfg, continue_mode=False):
                     # load filtered by campaign: player ids are reused across campaigns
                     p = find_cache_path(cfg, processed_player, processed_pt)
                     if p:
-                        continue_anchor = cl.load_cache(p)
+                        continue_anchor = cache_meta_of(p) or cl.load_cache(p, include_history=False)
                 anchor = continue_anchor
             elif processed_player:
                 p = find_cache_path(cfg, processed_player, processed_pt)
                 if p:
-                    watch_anchor = cl.load_cache(p)
+                    watch_anchor = cache_meta_of(p) or cl.load_cache(p, include_history=False)
                 anchor = watch_anchor
             else:
                 anchor = watch_anchor
@@ -2919,12 +2963,13 @@ def step_scan(cfg):
 # --- Other commands ------------------------------------------------------------
 
 def step_status(cfg):
-    caches = all_caches(cfg)
+    caches = all_caches(cfg, meta_only=True)
     if not caches:
         llm.log("暂无玩家缓存 (运行 watch 或 continue 建立素材库)")
         return
     for key in sorted(caches, key=lambda k: (k[0], str(k[1]))):
-        path, cache = caches[key]
+        path, _meta = caches[key]
+        cache = cl.load_cache(path, fresh=True)
         n_mem = sum(len(c.get("memories") or []) for c in cache["characters"].values())
         death = cache.get("player_death")
         dstr = (f"已死于 {death.get('date')} ({death.get('reason')})"
@@ -2942,7 +2987,7 @@ def step_bio(cfg, player_id=None, decade=None):
     """Generate a biography by hand; player_id defaults to the current campaign's player and a non-empty
     decade selects that decade biography instead. Several caches sharing one id prefer the current
     campaign's playthrough_id and otherwise the newest last_date, which the log reports."""
-    caches = all_caches(cfg)
+    caches = all_caches(cfg, meta_only=True)
     if not caches:
         llm.log("暂无玩家缓存 (先运行 watch/continue)")
         return None
@@ -2967,7 +3012,8 @@ def step_bio(cfg, player_id=None, decade=None):
             llm.log(f"玩家 {player_id} 存在多战役缓存且未匹配当前战役, "
                     f"取 {cands[key][1].get('player_name')} "
                     f"(last={cands[key][1].get('last_date')})")
-    _path, cache = cands[key]
+    path, _meta = cands[key]
+    cache = cl.load_cache(path)
     llm.log(f"生成传记: {cache.get('player_name')} (id={player_id}, "
             f"战役={cache.get('playthrough_id')})")
     out_path, _ = generate_bio(cfg, cache, force=True, decade=decade)
@@ -3198,11 +3244,11 @@ def _recompress_file(path, codec="xz", preset=None):
         except OSError:
             pass
     if got == out:
+        cl.melt_memo_drop(p)   # drop the stale memo entry before removing the source
         try:
             os.remove(p)
         except OSError:
             pass
-        cl.melt_memo_drop(p)   # drop the stale memo entry
     return got
 
 
