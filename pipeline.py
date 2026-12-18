@@ -594,9 +594,6 @@ def find_latest_session_folder(name, output_dir):
 # freshly numbered folder, the same player keeps it, and a new player opens another one.
 _WATCH_SESSION = {"active": False, "folder": None, "player_key": None}
 
-# Console heartbeat interval for idle monitoring, in 60 s poll rounds (~half an hour at 30).
-IDLE_HEARTBEAT_ROUNDS = 30
-
 
 def resolve_output_folder(cfg, cache, continue_mode=False):
     """Session folder this cache should use (pure function). continue reuses the bound folder, the
@@ -2814,17 +2811,16 @@ def step_watch(cfg, continue_mode=False):
         _auto_decade_bios(cfg, _campaign_caches(cfg, continue_anchor, meta_only=True))
     # Monitoring loop: newest save only, session dedup, wait for a stable file, and checks
     # scoped to the current campaign
-    interval = max(5, int(cfg.get("poll_interval_seconds", 60)))
-    max_interval = max(interval, int(cfg.get("poll_max_interval_seconds", 300)))
+    interval = max(5, int(cfg.get("poll_interval_seconds", 30)))
+    max_interval = max(interval, int(cfg.get("poll_max_interval_seconds", 60)))
     last_mtime = None      # mtime of the last processed file, so one file is not handled twice
     last_date = None       # last processed date: a re-save or rotated copy of it is not merged again
     last_player = None     # player of the last processed save; a change means a new game, where the
                            # same date may legitimately reappear
     watch_anchor = None    # watch mode: cache built by the first new save; later rounds check only
                            # that campaign
-    idle_rounds = 0        # consecutive rounds with no new save; the console reports the first
-                           # idle round and then one every IDLE_HEARTBEAT rounds, the rest go to
-                           # the log file
+    idle_rounds = 0        # consecutive rounds with no new save; only the first idle round prints
+                           # to the console, later idle rounds go to the log file only
     while True:
         try:
             s = _newest_save(save_dir)
@@ -2865,11 +2861,11 @@ def step_watch(cfg, continue_mode=False):
                 llm.log(f"并入 {processed} 个新档")
                 idle_rounds = 0
             else:
-                # An idle round no longer prints on every poll (60 s apart); the console keeps
-                # a heartbeat instead
+                # Print only the first idle round to the console; later idle rounds stay in
+                # journal.log so an unattended console never fills with idle heartbeats
                 idle_rounds += 1
                 msg = f"无新存档 (已空转 {idle_rounds} 轮)"
-                if idle_rounds == 1 or idle_rounds % IDLE_HEARTBEAT_ROUNDS == 0:
+                if idle_rounds == 1:
                     llm.log(msg)
                 else:
                     llm.log(msg, detail=True)
@@ -3757,10 +3753,12 @@ def main():
     cfg = llm.load_config()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "watch":
-        cfg["poll_interval_seconds"] = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+        if len(sys.argv) > 2:
+            cfg["poll_interval_seconds"] = int(sys.argv[2])
         step_watch(cfg, continue_mode=False)
     elif cmd == "continue":
-        cfg["poll_interval_seconds"] = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+        if len(sys.argv) > 2:
+            cfg["poll_interval_seconds"] = int(sys.argv[2])
         step_watch(cfg, continue_mode=True)
     elif cmd == "scan":
         # startup performs no self-check: tables are always handled by hand

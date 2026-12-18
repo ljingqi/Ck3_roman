@@ -67,7 +67,7 @@ pip install -r requirements.txt
 | `rakaly_path` | `tools\rakaly.exe` | rakaly 可执行文件路径。 |
 | `output_dir` | 项目下 `output` | 传记与缓存输出位置。 |
 | `log_dir` | 项目下 `logs` | 运行日志与提示词实录。 |
-| `poll_interval_seconds` | `3600` | watch 模式的轮询间隔（秒）。 |
+| `poll_interval_seconds` | `30` | watch/continue 模式的默认轮询间隔（秒），空闲时最高退避至 `poll_max_interval_seconds`（默认 `60` 秒）。 |
 | `max_tokens` | `12800` | 单次请求输出上限。 |
 | `temperature` | `1.1` | 生成温度。 |
 | `llm_max_concurrency` | `6` | 并发请求上限；上游报「资源不足」时调小。 |

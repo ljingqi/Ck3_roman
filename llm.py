@@ -29,7 +29,7 @@ DEFAULT_CONFIG = {
     "output_dir": os.path.join(SCRIPT_DIR, "output"),
     "log_dir": os.path.join(SCRIPT_DIR, "logs"),
     # poll interval, seconds
-    "poll_interval_seconds": 3600,
+    "poll_interval_seconds": 30,
     "max_tokens": 12800,
     "temperature": 1.1,
     "prompt_log_enabled": True,
@@ -53,7 +53,7 @@ DEFAULT_CONFIG = {
     # memory sidecar retention in game years; 0 keeps every sidecar (default: keep all)
     "keep_sidecar_years": 0,
     # upper bound for idle watch/continue polling backoff (seconds)
-    "poll_max_interval_seconds": 300,
+    "poll_max_interval_seconds": 60,
 }
 
 

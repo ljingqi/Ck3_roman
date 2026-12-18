@@ -76,7 +76,7 @@ contains your API key and is excluded by `.gitignore`, so it will not be committ
 | `rakaly_path` | `tools\rakaly.exe` | Path to the rakaly executable. |
 | `output_dir` | `output` under the project | Where biographies and caches are written. |
 | `log_dir` | `logs` under the project | Run logs and prompt transcripts. |
-| `poll_interval_seconds` | `3600` | watch-mode polling interval (seconds). |
+| `poll_interval_seconds` | `30` | Default watch/continue polling interval (seconds); backs off when idle up to `poll_max_interval_seconds` (default `60`). |
 | `max_tokens` | `12800` | Per-request output limit. |
 | `temperature` | `1.1` | Generation temperature. |
 | `llm_max_concurrency` | `6` | Maximum concurrent requests; lower it if the upstream reports "insufficient resources". |
