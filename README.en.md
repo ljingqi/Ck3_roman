@@ -330,7 +330,10 @@ article (`python pipeline.py bio <player_id>`).
 
 ## 8. License
 
-This project is released under **GPL-3.0**; see [LICENSE](LICENSE).
+This project is released under **MITNC-1.0** (MIT + NO CLAUDE, SPDX: `LicenseRef-MITNC-1.0`);
+see [LICENSE](LICENSE). Everyone except Anthropic, PBC and its affiliates may use, modify and
+redistribute it under MIT-style terms; it is a source-available license, not an OSI-approved
+open source license.
 
 *Crusader Kings III* and related content are copyright Paradox Interactive. This tool is
 only a helper for secondary creation based on personal saves and contains no original game

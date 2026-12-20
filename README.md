@@ -280,7 +280,9 @@ A：先看 `output\<宗族>\data\` 里该玩家的缓存与快照，再决定是
 
 ## 八、许可
 
-本项目以 **GPL-3.0** 发布，见 [LICENSE](LICENSE)。
+本项目以 **MITNC-1.0**（MIT + NO CLAUDE，SPDX：`LicenseRef-MITNC-1.0`）发布，见
+[LICENSE](LICENSE)。除 Anthropic, PBC 及其关联方外，其余使用者按 MIT 条款自由使用、
+修改与再分发；该许可证属于 source-available，非 OSI 开源许可。
 
 《十字军之王3》及相关内容的著作权归 Paradox Interactive 所有；本工具仅为个人存档的
 二次创作辅助，不含任何游戏原始资源。rakaly 为第三方工具，请遵循其自身许可。
